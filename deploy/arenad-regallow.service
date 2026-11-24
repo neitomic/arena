@@ -1,0 +1,12 @@
+[Unit]
+Description=Docker Hub allowlist proxy
+After=arenad-net.service arenad-registry.service
+Requires=arenad-net.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/regallow --listen 172.16.0.1:5000 --upstream 127.0.0.1:5001 --allowlist /var/lib/arena/registry/allowlist --readonly-flag /run/arena/registry.readonly --counters /run/arena/registry.counters --inflight /run/arena/registry.inflight
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

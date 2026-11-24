@@ -1,0 +1,16 @@
+[limits]
+max_sandboxes = 20
+max_total_mem_mib = 81920
+default_ttl_s = 1800
+max_ttl_s = 7200
+agent_ready_timeout_ms = 2000
+max_write_bytes = 67108864
+max_read_bytes = 67108864
+rootfs_quota_bytes = 12884901888
+
+[paths]
+state_dir = "/var/lib/arena"
+api_sock = "/run/arena/api.sock"
+
+[auth]
+allowed_gids = ["arena-agents"]

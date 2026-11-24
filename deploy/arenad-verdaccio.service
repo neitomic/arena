@@ -1,0 +1,12 @@
+[Unit]
+Description=Verdaccio npm mirror
+After=arenad-net.service
+Requires=arenad-net.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/verdaccio --config /etc/arena/verdaccio.yaml
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

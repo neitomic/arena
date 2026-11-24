@@ -1,0 +1,13 @@
+{
+  "registry-mirrors": ["http://10.0.0.1:5000"],
+  "insecure-registries": ["http://10.0.0.1:5000"],
+  "iptables": true,
+  "ip6tables": false,
+  "live-restore": false,
+  "storage-driver": "overlay2",
+  "exec-opts": ["native.cgroupdriver=systemd"],
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" },
+  "default-address-pools": [{ "base": "172.17.0.0/16", "size": 24 }],
+  "dns": ["10.0.0.1"]
+}

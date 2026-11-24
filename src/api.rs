@@ -1,0 +1,833 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth::{self, Cred};
+use crate::error::ApiError;
+use crate::forward;
+use crate::http_codec::{self, Chunked, Request, Response};
+use crate::protocol::{self, GuestRequest};
+use crate::quota::QuotaState;
+use crate::runtime::{self, App, Meta, Sandbox};
+use crate::MAX_CHUNK;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Route {
+    Create,
+    Exec { id: String },
+    PutFile { id: String },
+    GetFile { id: String },
+    Forward { id: String },
+    Delete { id: String },
+}
+
+pub fn route(method: &str, path: &str) -> Option<Route> {
+    let method = method.to_ascii_uppercase();
+    if method == "POST" && path == "/v1/sandboxes" {
+        return Some(Route::Create);
+    }
+    let rest = path.strip_prefix("/v1/sandboxes/")?;
+    let (id, action) = match rest.split_once('/') {
+        Some((id, action)) => (id, Some(action)),
+        None => (rest, None),
+    };
+    if !valid_id(id) {
+        return None;
+    }
+    match (method.as_str(), action) {
+        ("POST", Some("exec")) => Some(Route::Exec { id: id.to_string() }),
+        ("PUT", Some("files")) => Some(Route::PutFile { id: id.to_string() }),
+        ("GET", Some("files")) => Some(Route::GetFile { id: id.to_string() }),
+        ("POST", Some("forward")) => Some(Route::Forward { id: id.to_string() }),
+        ("DELETE", None) => Some(Route::Delete { id: id.to_string() }),
+        _ => None,
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.starts_with("sb-")
+        && id.len() > 3
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+pub enum ExecPiece {
+    Line(String),
+    Exit(i32),
+}
+
+pub fn translate_guest_event(line: &str) -> Result<ExecPiece, String> {
+    let value: Value = serde_json::from_str(line).map_err(|err| err.to_string())?;
+    match value.get("type").and_then(|t| t.as_str()) {
+        Some("stdout") | Some("stderr") => {
+            let stream = value["type"].as_str().unwrap_or("stdout");
+            let data = value["data"].as_str().unwrap_or("");
+            let text = protocol::b64_to_utf8_lossy(data).map_err(|err| err.to_string())?;
+            Ok(ExecPiece::Line(protocol::http_stream_line(stream, &text)))
+        }
+        Some("exit") => Ok(ExecPiece::Exit(value["code"].as_i64().unwrap_or(1) as i32)),
+        Some("error") => Err(value["message"]
+            .as_str()
+            .unwrap_or("guest error")
+            .to_string()),
+        other => Err(format!("unexpected guest event {other:?}")),
+    }
+}
+
+pub fn serve_one(app: &Arc<App>, mut stream: UnixStream) -> io::Result<()> {
+    let cred = auth::peer_cred(&stream).ok();
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let req = match http_codec::read_request_limited(&mut reader, MAX_CHUNK as usize) {
+        Ok(req) => req,
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput && err.to_string() == "file_too_large" => {
+            return write_error(&mut stream, &ApiError::file_too_large());
+        }
+        Err(err) => {
+            return write_error(&mut stream, &ApiError::bad_request(err.to_string()));
+        }
+    };
+    if let Err(err) = authorize(app, cred) {
+        return write_error(&mut stream, &err);
+    }
+    match dispatch(app, &req, &mut stream) {
+        Ok(()) => Ok(()),
+        Err(err) => write_error(&mut stream, &err),
+    }
+}
+
+fn authorize(app: &App, cred: Option<Cred>) -> Result<(), ApiError> {
+    let Some(cred) = cred else {
+        return Err(ApiError::forbidden());
+    };
+    auth::authorize_pid(cred, &app.allowed_gids)
+}
+
+fn dispatch(app: &Arc<App>, req: &Request, stream: &mut UnixStream) -> Result<(), ApiError> {
+    let Some(route) = route(&req.method, &req.path) else {
+        return Err(ApiError::bad_request("unknown route"));
+    };
+    match route {
+        Route::Create => create(app, req, stream),
+        Route::Exec { id } => exec(app, &id, req, stream),
+        Route::PutFile { id } => put_file(app, &id, req, stream),
+        Route::GetFile { id } => get_file(app, &id, req, stream),
+        Route::Forward { id } => forward_port(app, &id, req, stream),
+        Route::Delete { id } => delete(app, &id, stream),
+    }
+}
+
+fn create(app: &Arc<App>, req: &Request, stream: &mut UnixStream) -> Result<(), ApiError> {
+    let body: runtime::CreateBody = serde_json::from_slice(&req.body)
+        .map_err(|err| ApiError::bad_request(format!("json: {err}")))?;
+    match runtime::create(app, body) {
+        Ok(created) => {
+            let body = serde_json::to_string(&created).expect("created");
+            Response::json(201, body)
+                .write_to(stream)
+                .map_err(|err| ApiError::bad_request(err.to_string()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecBody {
+    cmd: Vec<String>,
+    #[serde(default = "default_cwd")]
+    cwd: String,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    timeout_s: u64,
+}
+
+fn default_cwd() -> String {
+    "/work".into()
+}
+
+fn exec(
+    app: &Arc<App>,
+    id: &str,
+    req: &Request,
+    stream: &mut UnixStream,
+) -> Result<(), ApiError> {
+    let meta = require_live(app, id)?;
+    let body: ExecBody = serde_json::from_slice(&req.body)
+        .map_err(|err| ApiError::bad_request(format!("json: {err}")))?;
+    if body.cmd.is_empty() {
+        return Err(ApiError::bad_request("cmd is empty"));
+    }
+    let timeout_s = if body.timeout_s == 0 { 60 } else { body.timeout_s };
+    if quota_now(app, id) == QuotaState::Exceeded {
+        let _ = runtime::destroy(app, id);
+        return Err(ApiError::disk_quota());
+    }
+    try_busy(app, id)?;
+    let _guard = BusyGuard { app, id: id.to_string() };
+    let request = GuestRequest::Exec {
+        id: "1".into(),
+        cmd: body.cmd,
+        cwd: body.cwd,
+        env: body.env,
+        timeout_s,
+    };
+    let mut guest = runtime::guest_call(&runtime::vsock_sock(&app.config.paths.state_dir, id), &request)
+        .map_err(|_| ApiError::agent_timeout())?;
+    let _ = guest.set_read_timeout(Some(Duration::from_secs(timeout_s.saturating_add(5))));
+    let started = Instant::now();
+    let mut chunked = Chunked::start(&mut *stream, "application/x-ndjson")
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    loop {
+        let line = match read_line(&mut guest) {
+            Ok(line) => line,
+            Err(_) => {
+                let exit = protocol::http_exit_line(124, started.elapsed().as_millis() as u64);
+                let _ = chunked.write_chunk(format!("{exit}\n").as_bytes());
+                let _ = chunked.finish();
+                log_meta(&meta, json!({"exit_code": 124, "duration_ms": started.elapsed().as_millis() as u64, "error.code": "agent_timeout"}));
+                return Ok(());
+            }
+        };
+        match translate_guest_event(&line) {
+            Ok(ExecPiece::Line(text)) => {
+                if chunked
+                    .write_chunk(format!("{text}\n").as_bytes())
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            Ok(ExecPiece::Exit(code)) => {
+                if quota_now(app, id) == QuotaState::Exceeded {
+                    let _ = chunked.write_chunk(format!("{}\n", protocol::disk_quota_line()).as_bytes());
+                    let _ = chunked.finish();
+                    log_meta(&meta, json!({"error.code": "disk_quota", "duration_ms": started.elapsed().as_millis() as u64}));
+                    let _ = runtime::destroy(app, id);
+                    return Ok(());
+                }
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let exit = protocol::http_exit_line(code, duration_ms);
+                let _ = chunked.write_chunk(format!("{exit}\n").as_bytes());
+                let _ = chunked.finish();
+                log_meta(&meta, json!({"exit_code": code, "duration_ms": duration_ms}));
+                return Ok(());
+            }
+            Err(message) => {
+                let text = protocol::http_stream_line("stderr", &message);
+                let _ = chunked.write_chunk(format!("{text}\n").as_bytes());
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let exit = protocol::http_exit_line(1, duration_ms);
+                let _ = chunked.write_chunk(format!("{exit}\n").as_bytes());
+                let _ = chunked.finish();
+                log_meta(&meta, json!({"exit_code": 1, "duration_ms": duration_ms, "error.code": "bad_request"}));
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn put_file(app: &App, id: &str, req: &Request, stream: &mut UnixStream) -> Result<(), ApiError> {
+    let meta = require_live(app, id)?;
+    let path = req
+        .query_value("path")
+        .ok_or_else(|| ApiError::bad_request("missing path"))?
+        .to_string();
+    protocol::lexical_write_path(&path).map_err(ApiError::bad_request)?;
+    if req.body.len() as u64 > app.config.limits.max_write_bytes {
+        return Err(ApiError::file_too_large());
+    }
+    let expect = req
+        .header("x-file-sha256")
+        .ok_or_else(|| ApiError::bad_request("missing X-File-Sha256"))?;
+    if protocol::sha256_hex(&req.body) != expect {
+        return Err(ApiError::checksum_mismatch());
+    }
+    if quota_now(app, id) == QuotaState::Exceeded {
+        let _ = runtime::destroy(app, id);
+        return Err(ApiError::disk_quota());
+    }
+    let mode = parse_mode(req.header("x-file-mode").unwrap_or("0644"))?;
+    let offset = req
+        .header("x-file-offset")
+        .unwrap_or("0")
+        .parse::<u64>()
+        .map_err(|_| ApiError::bad_request("bad X-File-Offset"))?;
+    let request = GuestRequest::WriteFile {
+        id: "1".into(),
+        path: path.clone(),
+        size: req.body.len() as u64,
+        mode,
+        offset,
+        sha256: expect.to_string(),
+    };
+    let mut guest = runtime::guest_call(&runtime::vsock_sock(&app.config.paths.state_dir, id), &request)
+        .map_err(|_| ApiError::agent_timeout())?;
+    let _ = guest.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = guest.set_read_timeout(Some(Duration::from_secs(60)));
+    guest
+        .write_all(&req.body)
+        .map_err(|_| ApiError::agent_timeout())?;
+    guest.flush().map_err(|_| ApiError::agent_timeout())?;
+    let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+    let value: Value = serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    if value.get("type").and_then(|t| t.as_str()) == Some("error") {
+        return Err(ApiError::bad_request(
+            value["message"].as_str().unwrap_or("guest write failed"),
+        ));
+    }
+    let wrote = value.get("wrote").and_then(|v| v.as_u64()).unwrap_or(req.body.len() as u64);
+    app.metrics.add_bytes(wrote);
+    log_meta(&meta, json!({"bytes": wrote}));
+    let body = json!({"path": path, "wrote": wrote, "offset": offset}).to_string();
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn get_file(app: &App, id: &str, req: &Request, stream: &mut UnixStream) -> Result<(), ApiError> {
+    let _meta = require_live(app, id)?;
+    let path = req
+        .query_value("path")
+        .ok_or_else(|| ApiError::bad_request("missing path"))?
+        .to_string();
+    if path.is_empty() || !path.starts_with('/') || path.contains('\0') || path.contains("..") {
+        return Err(ApiError::bad_request("bad path"));
+    }
+    let offset = req
+        .query_value("offset")
+        .unwrap_or("0")
+        .parse::<u64>()
+        .map_err(|_| ApiError::bad_request("bad offset"))?;
+    let max = match req.query_value("max") {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| ApiError::bad_request("bad max"))?,
+        None => app.config.limits.max_read_bytes,
+    };
+    if max > app.config.limits.max_read_bytes {
+        return Err(ApiError::file_too_large());
+    }
+    let request = GuestRequest::ReadFile {
+        id: "1".into(),
+        path,
+        offset,
+        max,
+    };
+    let mut guest = runtime::guest_call(&runtime::vsock_sock(&app.config.paths.state_dir, id), &request)
+        .map_err(|_| ApiError::agent_timeout())?;
+    let _ = guest.set_read_timeout(Some(Duration::from_secs(60)));
+    let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+    let value: Value = serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    if value.get("type").and_then(|t| t.as_str()) == Some("error") {
+        return Err(ApiError::bad_request(
+            value["message"].as_str().unwrap_or("guest read failed"),
+        ));
+    }
+    let size = value.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    if size > max {
+        return Err(ApiError::bad_request("guest returned more than max"));
+    }
+    let mut body = vec![0; size as usize];
+    if size > 0 {
+        guest
+            .read_exact(&mut body)
+            .map_err(|_| ApiError::agent_timeout())?;
+    }
+    let sha = value
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if protocol::sha256_hex(&body) != sha {
+        return Err(ApiError::checksum_mismatch());
+    }
+    let eof = value.get("eof").and_then(|v| v.as_bool()).unwrap_or(true);
+    let file_offset = value.get("offset").and_then(|v| v.as_u64()).unwrap_or(offset);
+    app.metrics.add_bytes(size);
+    let mut resp = Response::new(200, "OK", "application/octet-stream", body);
+    resp.headers.push(("X-File-Offset".into(), file_offset.to_string()));
+    resp.headers.push(("X-File-Size".into(), size.to_string()));
+    resp.headers.push(("X-File-Eof".into(), if eof { "true" } else { "false" }.into()));
+    resp.headers.push(("X-File-Sha256".into(), sha));
+    resp.write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct ForwardBody {
+    guest_port: u16,
+}
+
+fn forward_port(app: &App, id: &str, req: &Request, stream: &mut UnixStream) -> Result<(), ApiError> {
+    let meta = require_live(app, id)?;
+    let body: ForwardBody = serde_json::from_slice(&req.body)
+        .map_err(|err| ApiError::bad_request(format!("json: {err}")))?;
+    if body.guest_port == 0 {
+        return Err(ApiError::bad_request("guest_port is 0"));
+    }
+    let host_port = forward::publish(id, body.guest_port).map_err(map_forward_err)?;
+    record_forward(app, id, body.guest_port, host_port);
+    log_meta(&meta, json!({"guest_port": body.guest_port, "host_port": host_port}));
+    let body = json!({
+        "host_bind": "127.0.0.1",
+        "host_port": host_port,
+        "guest_port": body.guest_port,
+    })
+    .to_string();
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn delete(app: &App, id: &str, stream: &mut UnixStream) -> Result<(), ApiError> {
+    let existed = runtime::destroy(app, id)?;
+    let body = json!({"destroyed": true, "existed": existed}).to_string();
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn map_forward_err(err: io::Error) -> ApiError {
+    if err.kind() == io::ErrorKind::ConnectionRefused || err.to_string().contains("closed") {
+        ApiError::guest_port_closed()
+    } else {
+        ApiError::bad_request(err.to_string())
+    }
+}
+
+fn record_forward(app: &App, id: &str, guest_port: u16, host_port: u16) {
+    let mut map = app.sandboxes.lock().expect("sandboxes");
+    let Some(sandbox) = map.get_mut(id) else {
+        return;
+    };
+    sandbox.meta.forwards.push(runtime::ForwardMeta {
+        guest_port,
+        host_port,
+    });
+    let meta = sandbox.meta.clone();
+    drop(map);
+    let path = app
+        .config
+        .paths
+        .state_dir
+        .join("sandboxes")
+        .join(id)
+        .join("meta.json");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+        let _ = fs::write(path, bytes);
+    }
+}
+
+fn require_live(app: &App, id: &str) -> Result<Meta, ApiError> {
+    let decision = {
+        let map = app.sandboxes.lock().expect("sandboxes");
+        match map.get(id) {
+            None => Err(ApiError::unknown_sandbox()),
+            Some(sandbox) if runtime::expired(&sandbox.meta.expires_at) => Err(ApiError::ttl_expired()),
+            Some(sandbox) => Ok(sandbox.meta.clone()),
+        }
+    };
+    if matches!(decision, Err(ref err) if err.code == "ttl_expired") {
+        let _ = runtime::destroy(app, id);
+    }
+    decision
+}
+
+fn try_busy(app: &App, id: &str) -> Result<(), ApiError> {
+    let mut map = app.sandboxes.lock().expect("sandboxes");
+    let Some(sandbox) = map.get_mut(id) else {
+        return Err(ApiError::unknown_sandbox());
+    };
+    if sandbox.busy {
+        return Err(ApiError::sandbox_busy());
+    }
+    sandbox.busy = true;
+    Ok(())
+}
+
+fn clear_busy(app: &App, id: &str) {
+    if let Some(sandbox) = app.sandboxes.lock().expect("sandboxes").get_mut(id) {
+        sandbox.busy = false;
+    }
+}
+
+struct BusyGuard<'a> {
+    app: &'a App,
+    id: String,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        clear_busy(self.app, &self.id);
+    }
+}
+
+fn quota_now(app: &App, id: &str) -> QuotaState {
+    runtime::rootfs_quota(app, id)
+}
+
+fn parse_mode(text: &str) -> Result<u32, ApiError> {
+    let text = text.trim();
+    let mode = if text.starts_with('0') {
+        u32::from_str_radix(text, 8)
+    } else {
+        text.parse::<u32>()
+    }
+    .map_err(|_| ApiError::bad_request("bad X-File-Mode"))?;
+    Ok(mode & 0o777)
+}
+
+fn read_line(reader: &mut impl Read) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader.read(&mut byte)?;
+        if n == 0 || byte[0] == b'\n' {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn write_error(stream: &mut impl Write, err: &ApiError) -> io::Result<()> {
+    Response::json(err.status, err.body()).write_to(stream)
+}
+
+fn log_meta(meta: &Meta, extra: Value) {
+    let mut line = json!({
+        "sandbox_id": meta.sandbox_id,
+        "template": meta.template,
+        "template_version": meta.template_version,
+    });
+    if let (Some(obj), Some(more)) = (line.as_object_mut(), extra.as_object()) {
+        for (key, value) in more {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    println!("{line}");
+}
+
+pub fn insert_sandbox(app: &App, meta: Meta) {
+    app.sandboxes.lock().expect("sandboxes").insert(
+        meta.sandbox_id.clone(),
+        Sandbox { meta, busy: false },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::handle_conn;
+    use crate::config::Config;
+    use crate::http_codec::read_response;
+    use crate::runtime::{ForwardMeta, Meta};
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+    use std::thread;
+
+    fn test_app(dir: &Path) -> Arc<App> {
+        test_app_quota(dir, 12_884_901_888)
+    }
+
+    fn test_app_quota(dir: &Path, quota: u64) -> Arc<App> {
+        let mut config = Config::default();
+        config.paths.state_dir = dir.to_path_buf();
+        config.paths.api_sock = dir.join("api.sock");
+        config.limits.rootfs_quota_bytes = quota;
+        let mut app = App::new(config, true);
+        app.allowed_gids = vec![nix::unistd::getgid().as_raw()];
+        Arc::new(app)
+    }
+
+    fn request(method: &str, target: &str, extra_headers: &str, body: &str) -> String {
+        format!(
+            "{method} {target} HTTP/1.1\r\nHost: x\r\n{extra_headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn meta(id: &str, expires: &str) -> Meta {
+        Meta {
+            sandbox_id: id.into(),
+            template: "compose".into(),
+            template_version: "1.0.0".into(),
+            spec_sha256: "abc".into(),
+            slot: 19,
+            mem_mib: 4096,
+            vcpu: 2,
+            created_at: "2026-11-22T00:00:00Z".into(),
+            expires_at: expires.into(),
+            pid: 0,
+            forwards: Vec::<ForwardMeta>::new(),
+        }
+    }
+
+    fn call(app: &Arc<App>, raw: &str) -> http_codec::Incoming {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let app = Arc::clone(app);
+        thread::spawn(move || {
+            let _ = serve_one(&app, server);
+        });
+        client.write_all(raw.as_bytes()).unwrap();
+        read_response(&mut BufReader::new(client)).unwrap()
+    }
+
+    fn spawn_vsock(path: &Path) {
+        let _ = fs::remove_file(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(path).unwrap();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { break };
+                thread::spawn(move || {
+                    let mut line = Vec::new();
+                    let mut byte = [0u8; 1];
+                    loop {
+                        if stream.read(&mut byte).ok().unwrap_or(0) == 0 || byte[0] == b'\n' {
+                            break;
+                        }
+                        line.push(byte[0]);
+                    }
+                    let _ = stream.write_all(b"OK 52\n");
+                    let _ = stream.flush();
+                    let _ = handle_conn(stream, || true);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn routes_match_the_api() {
+        assert_eq!(route("POST", "/v1/sandboxes"), Some(Route::Create));
+        assert_eq!(
+            route("POST", "/v1/sandboxes/sb-01/exec"),
+            Some(Route::Exec { id: "sb-01".into() })
+        );
+        assert_eq!(route("POST", "/v1/sandboxes/nope/exec"), None);
+        assert!(translate_guest_event(
+            r#"{"id":"1","type":"stdout","data":"aGk="}"#
+        )
+        .unwrap()
+        .line()
+        .contains("hi"));
+    }
+
+    #[test]
+    fn invalid_utf8_stream_uses_replacement() {
+        let b64 = protocol::b64_encode(&[0xff, 0xfe]);
+        let line = format!(r#"{{"id":"1","type":"stderr","data":"{b64}"}}"#);
+        let piece = translate_guest_event(&line).unwrap();
+        let text = piece.line();
+        assert!(text.contains("stderr"));
+        assert!(text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn delete_unknown_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-del-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let resp = call(&app, &request("DELETE", "/v1/sandboxes/sb-missing", "", ""));
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["existed"], false);
+        assert_eq!(body["destroyed"], true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checksum_is_rejected_before_the_guest() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-sum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        insert_sandbox(&app, meta("sb-sum", "2099-01-01T00:00:00Z"));
+        let raw = request(
+            "PUT",
+            "/v1/sandboxes/sb-sum/files?path=%2Fwork%2Fa.txt",
+            "X-File-Sha256: 0000\r\nX-File-Mode: 0644\r\n",
+            "hello",
+        );
+        let resp = call(&app, &raw);
+        assert_eq!(resp.status, 400);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "checksum_mismatch");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_content_length_is_413() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let raw = "\
+PUT /v1/sandboxes/sb-big/files?path=%2Fwork%2Fa.txt HTTP/1.1\r\n\
+Host: x\r\n\
+Content-Length: 67108865\r\n\
+\r\n";
+        let resp = call(&app, raw);
+        assert_eq!(resp.status, 413);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_translates_stdout_and_exit() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-exec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let id = "sb-exec";
+        insert_sandbox(&app, meta(id, "2099-01-01T00:00:00Z"));
+        spawn_vsock(&runtime::vsock_sock(&dir, id));
+        let raw = request(
+            "POST",
+            "/v1/sandboxes/sb-exec/exec",
+            "Content-Type: application/json\r\n",
+            r#"{"cmd":["/bin/echo","hi"],"cwd":"/","timeout_s":5}"#,
+        );
+        let resp = call(&app, &raw);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let text = String::from_utf8_lossy(&resp.body);
+        assert!(text.contains("\"stream\":\"stdout\""));
+        assert!(text.contains("hi"));
+        assert!(text.contains("\"exit_code\":0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_before_exec_is_507_and_removes_the_sandbox() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-q-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sandboxes/sb-q")).unwrap();
+        fs::write(dir.join("sandboxes/sb-q/rootfs.ext4"), vec![1u8; 64]).unwrap();
+        let app = test_app_quota(&dir, 1);
+        insert_sandbox(&app, meta("sb-q", "2099-01-01T00:00:00Z"));
+        let raw = request(
+            "POST",
+            "/v1/sandboxes/sb-q/exec",
+            "",
+            r#"{"cmd":["/bin/echo","hi"],"timeout_s":5}"#,
+        );
+        let resp = call(&app, &raw);
+        assert_eq!(resp.status, 507);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "disk_quota");
+        assert!(!app.sandboxes.lock().unwrap().contains_key("sb-q"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_after_status_line_stays_200() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-q2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rootfs = dir.join("sandboxes/sb-q2/rootfs.ext4");
+        fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        fs::write(&rootfs, [1u8]).unwrap();
+        let app = test_app_quota(&dir, 1_048_576);
+        let id = "sb-q2";
+        insert_sandbox(&app, meta(id, "2099-01-01T00:00:00Z"));
+        spawn_vsock(&runtime::vsock_sock(&dir, id));
+        let rootfs2 = rootfs.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let _ = fs::write(&rootfs2, vec![7u8; 2 * 1024 * 1024]);
+        });
+        let raw = request(
+            "POST",
+            "/v1/sandboxes/sb-q2/exec",
+            "",
+            r#"{"cmd":["/bin/sleep","1"],"cwd":"/","timeout_s":5}"#,
+        );
+        let resp = call(&app, &raw);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let text = String::from_utf8_lossy(&resp.body);
+        assert!(text.contains("\"code\":\"disk_quota\""), "{text}");
+        assert!(!text.contains("exit_code"));
+        assert!(!app.sandboxes.lock().unwrap().contains_key(id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_exec_is_busy() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-busy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let id = "sb-busy";
+        insert_sandbox(&app, meta(id, "2099-01-01T00:00:00Z"));
+        spawn_vsock(&runtime::vsock_sock(&dir, id));
+        let raw = request(
+            "POST",
+            "/v1/sandboxes/sb-busy/exec",
+            "",
+            r#"{"cmd":["/bin/sleep","1"],"cwd":"/","timeout_s":5}"#,
+        );
+        let app2 = Arc::clone(&app);
+        let raw2 = raw.clone();
+        let first = thread::spawn(move || call(&app2, &raw2));
+        thread::sleep(Duration::from_millis(200));
+        let second = call(&app, &raw);
+        assert_eq!(second.status, 409);
+        let body: Value = serde_json::from_slice(&second.body).unwrap();
+        assert_eq!(body["error"]["code"], "sandbox_busy");
+        let first = first.join().unwrap();
+        assert_eq!(first.status, 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_exec_is_410() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-ttl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        insert_sandbox(&app, meta("sb-old", "2000-01-01T00:00:00Z"));
+        let raw = request(
+            "POST",
+            "/v1/sandboxes/sb-old/exec",
+            "",
+            r#"{"cmd":["/bin/echo","hi"],"timeout_s":5}"#,
+        );
+        let resp = call(&app, &raw);
+        assert_eq!(resp.status, 410);
+        assert!(!app.sandboxes.lock().unwrap().contains_key("sb-old"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_template_does_not_need_kvm() {
+        let dir = std::env::temp_dir().join(format!("arenad-api-tmpl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let raw = request("POST", "/v1/sandboxes", "", r#"{"template":"missing"}"#);
+        let resp = call(&app, &raw);
+        assert_eq!(resp.status, 404);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "unknown_template");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    impl ExecPiece {
+        fn line(&self) -> &str {
+            match self {
+                ExecPiece::Line(text) => text,
+                ExecPiece::Exit(_) => "",
+            }
+        }
+    }
+}

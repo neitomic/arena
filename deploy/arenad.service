@@ -1,0 +1,19 @@
+[Unit]
+Description=Arena, the Firecracker sandbox broker
+After=arenad-net.service
+Requires=arenad-net.service
+ConditionPathExists=/dev/kvm
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/arenad --config /etc/arena/arena.toml
+Delegate=yes
+Restart=on-failure
+TimeoutStopSec=30
+LimitNOFILE=1048576
+RuntimeDirectory=arena
+# /var/lib/arena is the XFS or btrfs volume. Do not let StateDirectory
+# recreate it as a plain directory on the root filesystem.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=sandbox DNS forwarder
+After=arenad-net.service
+Requires=arenad-net.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/dnsmasq-upstreams.sh
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/arena/dnsmasq.conf
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

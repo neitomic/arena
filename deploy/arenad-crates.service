@@ -1,0 +1,12 @@
+[Unit]
+Description=crates.io sparse-index proxy
+After=arenad-net.service
+Requires=arenad-net.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/crates-io-proxy --listen 172.16.0.1:3080 --cache-dir /var/lib/arena/crates
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

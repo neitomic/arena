@@ -1,0 +1,5 @@
+# Pins compiled into arenad. KEY=value, comments ignored.
+firecracker=v1.12.1
+kernel_build=fc-6.1-docker1
+registry=2.8.3
+devpi=6.21.0

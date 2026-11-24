@@ -1,0 +1,12 @@
+[Unit]
+Description=Arena guest agent
+After=docker.service
+Requires=docker.service
+
+[Service]
+ExecStart=/usr/local/bin/arena-agent
+Restart=on-failure
+RestartSec=0.2
+
+[Install]
+WantedBy=multi-user.target

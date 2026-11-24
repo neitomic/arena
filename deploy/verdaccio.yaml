@@ -1,0 +1,17 @@
+storage: /var/lib/arena/verdaccio/storage
+auth:
+  htpasswd:
+    file: /var/lib/arena/verdaccio/htpasswd
+uplinks:
+  npmjs:
+    url: https://registry.npmjs.org/
+packages:
+  "**":
+    access: $all
+    publish: $authenticated
+    proxy: npmjs
+log:
+  type: stdout
+  format: json
+listen: 172.16.0.1:4873
+max_body_size: 100mb

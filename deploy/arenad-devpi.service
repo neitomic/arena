@@ -1,0 +1,13 @@
+[Unit]
+Description=devpi PyPI mirror
+After=arenad-net.service
+Requires=arenad-net.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/devpi-ensure-init
+ExecStart=/usr/bin/devpi-server --serverdir /var/lib/arena/devpi/server --host 172.16.0.1 --port 3141 --restrict-modify=root
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

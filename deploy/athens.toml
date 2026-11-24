@@ -1,0 +1,6 @@
+# Athens disk storage. Port is host:port so the process binds sbsvc only.
+Port = "172.16.0.1:3000"
+StorageType = "disk"
+[Storage]
+  [Storage.Disk]
+    RootPath = "/var/lib/arena/athens/modules"

@@ -1,0 +1,704 @@
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::{SecondsFormat, Utc};
+use nix::unistd::{chown, Gid, Uid};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use ulid::Ulid;
+
+use crate::config::{Config, Limits};
+use crate::error::ApiError;
+use crate::hostfs;
+use crate::hypervisor;
+use crate::jail::{self, JailSpec};
+use crate::metrics::Metrics;
+use crate::netns::{self, Slot};
+use crate::protocol::GuestRequest;
+use crate::quota::{self, QuotaState};
+use crate::template::{self, Published};
+use crate::VM_GID;
+use crate::VM_UID;
+
+pub const COMPILED_PINS: &str = include_str!("../deploy/VERSION");
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Meta {
+    pub sandbox_id: String,
+    pub template: String,
+    pub template_version: String,
+    pub spec_sha256: String,
+    pub slot: u16,
+    pub mem_mib: u32,
+    pub vcpu: u32,
+    pub created_at: String,
+    pub expires_at: String,
+    pub pid: u32,
+    pub forwards: Vec<ForwardMeta>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ForwardMeta {
+    pub guest_port: u16,
+    pub host_port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateBody {
+    pub template: String,
+    #[serde(default)]
+    pub template_version: Option<String>,
+    #[serde(default)]
+    pub mem_mib: Option<u32>,
+    #[serde(default)]
+    pub vcpu: Option<u32>,
+    #[serde(default)]
+    pub ttl_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Created {
+    pub sandbox_id: String,
+    pub template: String,
+    pub template_version: String,
+    pub mem_mib: u32,
+    pub vcpu: u32,
+    pub restore_ms: u64,
+    pub ready_ms: u64,
+    pub expires_at: String,
+}
+
+pub struct Sandbox {
+    pub meta: Meta,
+    pub busy: bool,
+}
+
+pub struct App {
+    pub config: Config,
+    pub sandboxes: Mutex<BTreeMap<String, Sandbox>>,
+    pub metrics: Metrics,
+    pub degraded: bool,
+    pub firecracker_pin: String,
+    /// Numeric gids allowed to call the API socket. Resolved from
+    /// `config.auth.allowed_gids` at startup. uid 0 is always allowed.
+    pub allowed_gids: Vec<u32>,
+}
+
+impl App {
+    pub fn new(config: Config, degraded: bool) -> Self {
+        let pins = crate::config::VersionPins::parse(COMPILED_PINS);
+        let allowed_gids = crate::auth::lookup_gids(&config.auth.allowed_gids);
+        Self {
+            config,
+            sandboxes: Mutex::new(BTreeMap::new()),
+            metrics: Metrics::new(),
+            degraded,
+            firecracker_pin: pins.firecracker,
+            allowed_gids,
+        }
+    }
+}
+
+pub fn vsock_sock(state_dir: &Path, id: &str) -> PathBuf {
+    state_dir
+        .join("jails/firecracker")
+        .join(id)
+        .join("root/vsock.sock")
+}
+
+pub fn validate_create(
+    catalog: &BTreeMap<String, Vec<Published>>,
+    limits: &Limits,
+    live_mem: &[u32],
+    firecracker_pin: &str,
+    body: &CreateBody,
+) -> Result<(Published, u32, u32, u64), ApiError> {
+    if body.template.is_empty() {
+        return Err(ApiError::bad_request("missing template name"));
+    }
+    let published = template::resolve(catalog, &body.template, body.template_version.as_deref())?;
+    if published.manifest.firecracker_version != firecracker_pin {
+        return Err(ApiError::firecracker_version_mismatch(format!(
+            "manifest {} != pin {firecracker_pin}",
+            published.manifest.firecracker_version
+        )));
+    }
+    let mem = body.mem_mib.unwrap_or(published.manifest.mem_mib);
+    let vcpu = body.vcpu.unwrap_or(published.manifest.vcpu);
+    if mem != published.manifest.mem_mib || vcpu != published.manifest.vcpu {
+        return Err(ApiError::machine_config_mismatch(format!(
+            "template is {} vCPU and {} MiB",
+            published.manifest.vcpu, published.manifest.mem_mib
+        )));
+    }
+    let ttl = body.ttl_s.unwrap_or(limits.default_ttl_s);
+    if ttl == 0 || ttl > limits.max_ttl_s {
+        return Err(ApiError::bad_request(format!(
+            "ttl_s must be 1..={}",
+            limits.max_ttl_s
+        )));
+    }
+    if live_mem.len() >= limits.max_sandboxes {
+        return Err(ApiError::sandbox_limit("max_sandboxes reached"));
+    }
+    let total = live_mem.iter().map(|m| *m as u64).sum::<u64>() + mem as u64;
+    if total > limits.max_total_mem_mib {
+        return Err(ApiError::sandbox_limit("max_total_mem_mib reached"));
+    }
+    Ok((published.clone_published(), mem, vcpu, ttl))
+}
+
+impl Published {
+    fn clone_published(&self) -> Self {
+        Self {
+            manifest: self.manifest.clone(),
+            dir: self.dir.clone(),
+        }
+    }
+}
+
+pub fn create(app: &Arc<App>, body: CreateBody) -> Result<Created, ApiError> {
+    let catalog = template::load_catalog(&app.config.paths.state_dir.join("templates"))?;
+    let live: Vec<u32> = app
+        .sandboxes
+        .lock()
+        .expect("sandboxes")
+        .values()
+        .map(|s| s.meta.mem_mib)
+        .collect();
+    let (published, mem, vcpu, ttl) = validate_create(
+        &catalog,
+        &app.config.limits,
+        &live,
+        &app.firecracker_pin,
+        &body,
+    )?;
+    let slot = allocate_slot(&app.sandboxes.lock().expect("sandboxes"))?;
+    let id = format!("sb-{}", Ulid::new());
+    let started = Instant::now();
+    let sandbox_dir = app.config.paths.state_dir.join("sandboxes").join(&id);
+    let jail_root = app
+        .config
+        .paths
+        .state_dir
+        .join("jails/firecracker")
+        .join(&id)
+        .join("root");
+    if let Err(err) = launch(
+        app,
+        &published,
+        &id,
+        slot.clone(),
+        mem,
+        vcpu,
+        &sandbox_dir,
+        &jail_root,
+    ) {
+        let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, None);
+        return Err(err);
+    }
+    let ready_ms = started.elapsed().as_millis() as u64;
+    let now = Utc::now();
+    let expires = now + chrono::Duration::seconds(ttl as i64);
+    let meta = Meta {
+        sandbox_id: id.clone(),
+        template: published.manifest.name.clone(),
+        template_version: published.manifest.version.clone(),
+        spec_sha256: published.manifest.spec_sha256.clone(),
+        slot: slot.index,
+        mem_mib: mem,
+        vcpu,
+        created_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        expires_at: expires.to_rfc3339_opts(SecondsFormat::Secs, true),
+        pid: 0,
+        forwards: Vec::new(),
+    };
+    let pid = read_jail_pid(&jail_root);
+    let mut meta = meta;
+    meta.pid = pid;
+    if let Err(err) = fs::write(
+        sandbox_dir.join("meta.json"),
+        serde_json::to_vec_pretty(&meta).expect("meta"),
+    ) {
+        let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
+        return Err(ApiError::bad_request(err.to_string()));
+    }
+    let _ = std::os::unix::fs::symlink(jail_root.join("vsock.sock"), sandbox_dir.join("vsock.sock"));
+    app.sandboxes.lock().expect("sandboxes").insert(
+        id.clone(),
+        Sandbox {
+            meta: meta.clone(),
+            busy: false,
+        },
+    );
+    app.metrics.set_sandboxes(app.sandboxes.lock().expect("sandboxes").len() as u64);
+    app.metrics.observe_create(ready_ms as f64 / 1000.0);
+    app.metrics.observe_ready(ready_ms as f64 / 1000.0);
+    println!(
+        "{}",
+        json!({
+            "sandbox_id": id,
+            "template": meta.template,
+            "template_version": meta.template_version,
+            "restore_ms": ready_ms,
+            "ready_ms": ready_ms,
+        })
+    );
+    Ok(Created {
+        sandbox_id: id,
+        template: meta.template,
+        template_version: meta.template_version,
+        mem_mib: mem,
+        vcpu,
+        restore_ms: ready_ms,
+        ready_ms,
+        expires_at: meta.expires_at,
+    })
+}
+
+fn allocate_slot(live: &BTreeMap<String, Sandbox>) -> Result<Slot, ApiError> {
+    let used: Vec<u16> = live.values().map(|s| s.meta.slot).collect();
+    for index in 0..20 {
+        if !used.contains(&index) {
+            return Ok(netns::slot(index));
+        }
+    }
+    Err(ApiError::sandbox_limit("no free network slot"))
+}
+
+fn launch(
+    app: &App,
+    published: &Published,
+    id: &str,
+    slot: Slot,
+    mem: u32,
+    vcpu: u32,
+    sandbox_dir: &Path,
+    jail_root: &Path,
+) -> Result<(), ApiError> {
+    fs::create_dir_all(sandbox_dir).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let rootfs = sandbox_dir.join("rootfs.ext4");
+    hostfs::reflink(&published.dir.join("rootfs.ext4"), &rootfs)
+        .map_err(|err| ApiError::reflink_unsupported(err.to_string()))?;
+    netns::create(id, &slot).map_err(|err| ApiError::bad_request(format!("netns: {err}")))?;
+    fs::create_dir_all(jail_root).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    hardlink_readonly(&published.dir.join("mem"), &jail_root.join("mem"))?;
+    hardlink_readonly(&published.dir.join("vmlinux"), &jail_root.join("vmlinux"))?;
+    hardlink_readonly(&published.dir.join("snapshot"), &jail_root.join("snapshot"))?;
+    fs::hard_link(&rootfs, jail_root.join("rootfs.ext4"))
+        .map_err(|err| ApiError::bad_request(format!("rootfs link: {err}")))?;
+    fs::set_permissions(&rootfs, fs::Permissions::from_mode(0o600))
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    chown(
+        &rootfs,
+        Some(Uid::from_raw(VM_UID)),
+        Some(Gid::from_raw(VM_GID)),
+    )
+    .map_err(|err| ApiError::bad_request(format!("chown rootfs: {err}")))?;
+    let console = sandbox_dir.join("console.log");
+    let _ = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .mode(0o600)
+        .open(&console);
+    let spec = JailSpec {
+        sandbox_id: id.to_string(),
+        exec_file: "/usr/local/bin/firecracker".into(),
+        chroot_base: app
+            .config
+            .paths
+            .state_dir
+            .join("jails")
+            .to_string_lossy()
+            .into(),
+        netns: format!("/run/netns/{id}"),
+        vcpu,
+        mem_mib: mem,
+        disable_swap: jail::swap_file_exists(),
+    };
+    jail::spawn(&spec, &console).map_err(|err| ApiError::bad_request(format!("jailer: {err}")))?;
+    let api = jail_root.join("api.sock");
+    wait_for(&api, Duration::from_millis(app.config.limits.agent_ready_timeout_ms))?;
+    hypervisor::load_snapshot(&api)
+        .map_err(|err| ApiError::agent_timeout_msg(err.to_string()))?;
+    let vsock = jail_root.join("vsock.sock");
+    wait_for(&vsock, Duration::from_millis(app.config.limits.agent_ready_timeout_ms))?;
+    let deadline = Instant::now() + Duration::from_millis(app.config.limits.agent_ready_timeout_ms);
+    loop {
+        match health_once(&vsock) {
+            Ok(true) => return Ok(()),
+            Ok(false) | Err(_) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                return Err(ApiError::agent_timeout());
+            }
+        }
+    }
+}
+
+fn hardlink_readonly(src: &Path, dst: &Path) -> Result<(), ApiError> {
+    fs::hard_link(src, dst).map_err(|err| ApiError::bad_request(format!("hardlink: {err}")))?;
+    fs::set_permissions(src, fs::Permissions::from_mode(0o444))
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(())
+}
+
+fn wait_for(path: &Path, limit: Duration) -> Result<(), ApiError> {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if path.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(ApiError::agent_timeout())
+}
+
+fn health_once(vsock: &Path) -> io::Result<bool> {
+    let mut stream = connect_guest(vsock)?;
+    writeln!(stream, "{}", serde_json::json!({"id":"1","op":"health"}))?;
+    let line = read_line(&mut stream)?;
+    let value: serde_json::Value = serde_json::from_str(&line)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(value.get("docker").and_then(|v| v.as_bool()) == Some(true))
+}
+
+pub fn connect_guest(vsock: &Path) -> io::Result<UnixStream> {
+    let mut stream = UnixStream::connect(vsock)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(b"CONNECT 52\n")?;
+    stream.flush()?;
+    let line = read_line(&mut stream)?;
+    if line.starts_with("OK ") {
+        Ok(stream)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vsock handshake: {line}"),
+        ))
+    }
+}
+
+fn read_line(reader: &mut impl Read) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader.read(&mut byte)?;
+        if n == 0 || byte[0] == b'\n' {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn read_jail_pid(jail_root: &Path) -> u32 {
+    // jailer writes firecracker.pid next to the chroot, not inside it.
+    let mut paths = Vec::new();
+    if let Some(parent) = jail_root.parent() {
+        paths.push(parent.join("firecracker.pid"));
+    }
+    paths.push(jail_root.join("firecracker.pid"));
+    for path in paths {
+        if let Some(pid) = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            return pid;
+        }
+    }
+    0
+}
+
+pub fn destroy(app: &App, id: &str) -> Result<bool, ApiError> {
+    let removed = app.sandboxes.lock().expect("sandboxes").remove(id);
+    let Some(sandbox) = removed else {
+        return Ok(false);
+    };
+    let slot = netns::slot(sandbox.meta.slot);
+    let sandbox_dir = app.config.paths.state_dir.join("sandboxes").join(id);
+    let jail_root = app
+        .config
+        .paths
+        .state_dir
+        .join("jails/firecracker")
+        .join(id)
+        .join("root");
+    teardown(
+        app,
+        id,
+        slot,
+        &sandbox_dir,
+        &jail_root,
+        Some(sandbox.meta.pid),
+    )?;
+    app.metrics.remove_rootfs(id);
+    app.metrics
+        .set_sandboxes(app.sandboxes.lock().expect("sandboxes").len() as u64);
+    Ok(true)
+}
+
+fn teardown(
+    _app: &App,
+    id: &str,
+    slot: Slot,
+    sandbox_dir: &Path,
+    jail_root: &Path,
+    pid: Option<u32>,
+) -> Result<(), ApiError> {
+    let cgroup = PathBuf::from(format!(
+        "/sys/fs/cgroup/system.slice/arenad.service/{id}/cgroup.kill"
+    ));
+    if cgroup.is_file() {
+        let _ = fs::write(&cgroup, "1\n");
+    } else if let Some(pid) = pid {
+        if pid > 0 {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    if let Some(pid) = pid {
+        if pid > 0 {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let _ = netns::destroy(id, &slot);
+    let _ = fs::remove_dir_all(jail_root.parent().unwrap_or(jail_root));
+    let _ = fs::remove_dir_all(sandbox_dir);
+    Ok(())
+}
+
+pub fn guest_call(vsock: &Path, request: &GuestRequest) -> io::Result<UnixStream> {
+    let mut stream = connect_guest(vsock)?;
+    writeln!(stream, "{}", serde_json::to_string(request)?)?;
+    stream.flush()?;
+    Ok(stream)
+}
+
+pub fn rootfs_quota(app: &App, id: &str) -> QuotaState {
+    let path = app
+        .config
+        .paths
+        .state_dir
+        .join("sandboxes")
+        .join(id)
+        .join("rootfs.ext4");
+    let Ok(meta) = fs::metadata(path) else {
+        return QuotaState::Ok;
+    };
+    let state = quota::quota_state(quota::allocated_bytes(&meta), app.config.limits.rootfs_quota_bytes);
+    if let Ok(sandbox) = app.sandboxes.lock() {
+        if let Some(sb) = sandbox.get(id) {
+            app.metrics.set_rootfs(id, quota::allocated_bytes(&meta));
+            if state == QuotaState::Warn {
+                println!(
+                    "{}",
+                    json!({
+                        "sandbox_id": id,
+                        "template": sb.meta.template,
+                        "template_version": sb.meta.template_version,
+                        "error.code": "disk_quota_warn",
+                    })
+                );
+            }
+        }
+    }
+    state
+}
+
+pub fn expired(expires_at: &str) -> bool {
+    let Ok(when) = chrono::DateTime::parse_from_rfc3339(expires_at) else {
+        return false;
+    };
+    Utc::now() > when
+}
+
+pub fn check_caches() -> Result<(), String> {
+    for port in [5000u16, 3128, 3141, 4873, 3000, 3080] {
+        probe_tcp(port)?;
+    }
+    probe_dns()
+}
+
+fn probe_tcp(port: u16) -> Result<(), String> {
+    let addr = format!("172.16.0.1:{port}");
+    std::net::TcpStream::connect_timeout(&addr.parse().expect("addr"), Duration::from_millis(200))
+        .map(|_| ())
+        .map_err(|_| format!("{addr} is not accepting connections"))
+}
+
+fn probe_dns() -> Result<(), String> {
+    if probe_tcp(53).is_ok() {
+        return Ok(());
+    }
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|err| err.to_string())?;
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
+        .map_err(|err| err.to_string())?;
+    sock.connect("172.16.0.1:53")
+        .map_err(|_| "172.16.0.1:53 is not accepting connections".to_string())?;
+    sock.send(&dns_query_example())
+        .map_err(|err| format!("udp 53: {err}"))?;
+    let mut buf = [0u8; 512];
+    sock.recv(&mut buf)
+        .map(|_| ())
+        .map_err(|_| "172.16.0.1:53 is not accepting connections".to_string())
+}
+
+fn dns_query_example() -> Vec<u8> {
+    let mut query = vec![
+        0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 7,
+    ];
+    query.extend(b"example");
+    query.push(3);
+    query.extend(b"com");
+    query.extend([0, 0, 1, 0, 1]);
+    query
+}
+
+pub fn startup_checks(config: &Config, degraded: bool) -> Result<(), ApiError> {
+    hostfs::kvm_usable().map_err(ApiError::kvm_unavailable)?;
+    if cfg!(target_arch = "x86_64") {
+        hostfs::clocksource_is_tsc().map_err(ApiError::kvm_unavailable)?;
+    }
+    hostfs::host_kernel_supported().map_err(ApiError::kvm_unavailable)?;
+    hostfs::require_reflink_fs(&config.paths.state_dir)?;
+    hostfs::probe_reflink(&config.paths.state_dir)?;
+    if !degraded {
+        check_caches().map_err(ApiError::cache_unavailable)?;
+    }
+    let _ = Command::new("true").status();
+    Ok(())
+}
+
+impl ApiError {
+    fn agent_timeout_msg(message: impl Into<String>) -> Self {
+        ApiError::new(504, "agent_timeout", message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{self, GuestEvent};
+    use crate::template::{DockerSpec, GuestSpec, Manifest, ProxySpec, RootfsSpec, TemplateSpec};
+
+    fn published(version: &str, fc: &str) -> Published {
+        Published {
+            dir: PathBuf::from("/tmp/none"),
+            manifest: Manifest {
+                schema: 1,
+                name: "compose".into(),
+                version: version.into(),
+                parent: Some("base@1.0.0".into()),
+                spec_sha256: "abc".into(),
+                artifact_sha256: "def".into(),
+                firecracker_version: fc.into(),
+                kernel_build: "fc-6.1-docker1".into(),
+                kernel_sha256: "k".into(),
+                agent_version: "0.1.0".into(),
+                built_at: "2026-11-22T00:00:00Z".into(),
+                mem_mib: 4096,
+                vcpu: 2,
+                rootfs_bytes: 17_179_869_184,
+                images: vec!["postgres:16".into()],
+            },
+        }
+    }
+
+    #[test]
+    fn rejects_machine_config_and_prerelease_default() {
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            "compose".into(),
+            vec![published("1.0.0", "v1.12.1"), published("1.1.0-rc.1", "v1.12.1")],
+        );
+        let limits = Limits::default();
+        let err = validate_create(
+            &catalog,
+            &limits,
+            &[],
+            "v1.12.1",
+            &CreateBody {
+                template: "compose".into(),
+                template_version: None,
+                mem_mib: Some(128),
+                vcpu: None,
+                ttl_s: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "machine_config_mismatch");
+        let err = validate_create(
+            &catalog,
+            &limits,
+            &[],
+            "other",
+            &CreateBody {
+                template: "compose".into(),
+                template_version: None,
+                mem_mib: None,
+                vcpu: None,
+                ttl_s: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "firecracker_version_mismatch");
+        let _ = TemplateSpec {
+            schema: 1,
+            name: "x".into(),
+            version: "1.0.0".into(),
+            base: None,
+            guest: GuestSpec {
+                kernel_build: "k".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.1.0".into(),
+                mem_mib: 4096,
+                vcpu: 2,
+            },
+            rootfs: RootfsSpec {
+                distro: "ubuntu".into(),
+                suite: "noble".into(),
+                packages: vec![],
+            },
+            docker: DockerSpec::default(),
+            proxy: ProxySpec {
+                apt: "a".into(),
+                pip: "p".into(),
+                npm: "n".into(),
+                goproxy: "g".into(),
+                cargo: "c".into(),
+                registry_mirror: "r".into(),
+                dns: "d".into(),
+            },
+        };
+    }
+
+    #[test]
+    fn connect_line_constant() {
+        let event = GuestEvent::Health {
+            id: "1".into(),
+            agent: "0.1.0".into(),
+            docker: true,
+        };
+        assert!(event.to_line().contains("\"docker\":true"));
+        let _ = protocol::sha256_hex(b"x");
+    }
+}

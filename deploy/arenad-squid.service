@@ -1,0 +1,13 @@
+[Unit]
+Description=apt HTTP cache
+After=arenad-net.service
+Requires=arenad-net.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/squid -z -f /etc/arena/squid.conf
+ExecStart=/usr/sbin/squid -N -f /etc/arena/squid.conf
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

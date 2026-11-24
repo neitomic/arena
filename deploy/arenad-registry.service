@@ -1,0 +1,13 @@
+[Unit]
+Description=Distribution pull-through registry
+After=arenad-net.service
+Requires=arenad-net.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/var/lib/arena/registry/hub.env
+ExecStart=/usr/local/bin/registry serve /var/lib/arena/registry/config.yml
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

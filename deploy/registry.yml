@@ -1,0 +1,19 @@
+version: 0.1
+log:
+  level: info
+  formatter: json
+storage:
+  filesystem:
+    rootdirectory: /var/lib/arena/registry/data
+  delete:
+    enabled: true
+http:
+  addr: 127.0.0.1:5001
+  relativeurls: true
+health:
+  storagedriver:
+    enabled: true
+    interval: 10s
+proxy:
+  remoteurl: https://registry-1.docker.io
+  ttl: 168h

@@ -1,0 +1,13 @@
+[Unit]
+Description=Arena service address on the sbsvc dummy interface
+DefaultDependencies=no
+After=network-pre.target
+Before=arenad.service arenad-registry.service arenad-regallow.service arenad-squid.service arenad-dns.service arenad-devpi.service arenad-verdaccio.service arenad-athens.service arenad-crates.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'ip link add sbsvc type dummy 2>/dev/null || true; ip link set sbsvc up; ip addr replace 172.16.0.1/32 dev sbsvc'
+
+[Install]
+WantedBy=multi-user.target

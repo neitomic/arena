@@ -1,0 +1,5 @@
+[source.crates-io]
+replace-with = "crates-io-mirror"
+
+[registries.crates-io-mirror]
+index = "sparse+http://10.0.0.1:3080/index/"

@@ -1,0 +1,14 @@
+table ip sandbox_host {
+  chain input {
+    type filter hook input priority -50; policy accept;
+    ip daddr 172.16.0.1 iifname "lo" accept
+    ip daddr 172.16.0.1 iifname "vh*" tcp dport { 53, 5000, 3128, 3141, 4873, 3000, 3080 } accept
+    ip daddr 172.16.0.1 iifname "vh*" udp dport 53 accept
+    ip daddr 172.16.0.1 drop
+  }
+  chain forward {
+    type filter hook forward priority -50; policy accept;
+    ip daddr 172.16.0.1 drop
+    ip saddr 172.16.0.1 drop
+  }
+}

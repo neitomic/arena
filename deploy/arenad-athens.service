@@ -1,0 +1,15 @@
+[Unit]
+Description=Athens Go module mirror
+After=arenad-net.service
+Requires=arenad-net.service
+
+[Service]
+Type=simple
+Environment=ATHENS_STORAGE_TYPE=disk
+Environment=ATHENS_DISK_STORAGE_ROOT=/var/lib/arena/athens/modules
+Environment=ATHENS_GO_BINARY_ENV_VARS=GOPROXY=https://proxy.golang.org,GOSUMDB=sum.golang.org
+ExecStart=/usr/local/bin/athens -config /etc/arena/athens.toml
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Arena cache and template retention
+After=arenad.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/arena-gc --state-dir /var/lib/arena
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,28 @@
+schema = 1
+name = "compose"
+version = "1.0.0"
+base = "base@1.0.0"
+
+[guest]
+kernel_build = "fc-6.1-docker1"
+arch = "x86_64"
+agent_version = "0.1.0"
+mem_mib = 4096
+vcpu = 2
+
+[rootfs]
+distro = "ubuntu"
+suite = "noble"
+packages = ["git", "curl", "ca-certificates", "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin", "iptables"]
+
+[docker]
+images = ["postgres:16", "redis:7"]
+
+[proxy]
+apt = "http://10.0.0.1:3128"
+pip = "http://10.0.0.1:3141/root/pypi/+simple/"
+npm = "http://10.0.0.1:4873/"
+goproxy = "http://10.0.0.1:3000"
+cargo = "sparse+http://10.0.0.1:3080/index/"
+registry_mirror = "http://10.0.0.1:5000"
+dns = "10.0.0.1"

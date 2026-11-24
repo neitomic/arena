@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Create a devpi serverdir from a one-line text root password.
+
+Reads the password file as bytes, strips one trailing newline, and exits
+non-zero without calling devpi-init when the remainder is empty, contains a
+NUL, is not UTF-8, or contains whitespace. Otherwise execs devpi-init with
+DEVPISERVER_ROOT_PASSWD set. That variable is devpi's --root-passwd. No
+password flag is placed on argv. --root-passwd-hash and --restrict-modify
+are not passed; the server unit passes --restrict-modify=root.
+"""
+
+import base64
+import os
+import pathlib
+import secrets
+import sys
+
+passwd_path = os.environ.get(
+    "ARENA_DEVPI_PASSWD", "/var/lib/arena/devpi/root.passwd"
+)
+serverdir = os.environ.get(
+    "ARENA_DEVPI_SERVERDIR", "/var/lib/arena/devpi/server"
+)
+init_bin = os.environ.get("ARENA_DEVPI_INIT", "devpi-init")
+
+path = pathlib.Path(passwd_path)
+if not path.exists():
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = base64.b64encode(secrets.token_bytes(32)).decode("ascii") + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.write(fd, token.encode("ascii"))
+    os.close(fd)
+
+raw = path.read_bytes()
+if raw.endswith(b"\n"):
+    raw = raw[:-1]
+if raw == b"" or b"\x00" in raw:
+    sys.exit(1)
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(1)
+if text == "" or any(ch.isspace() for ch in text):
+    sys.exit(1)
+
+sqlite = pathlib.Path(serverdir) / ".sqlite"
+if sqlite.is_file():
+    sys.exit(0)
+
+env = os.environ.copy()
+env["DEVPISERVER_ROOT_PASSWD"] = text
+os.execvpe(init_bin, [init_bin, "--serverdir", serverdir], env)
