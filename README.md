@@ -1,0 +1,109 @@
+# Arena
+
+A minimal, dependency-light Firecracker microVM sandbox broker and CLI written in Rust.
+
+`arenad` runs on a Linux KVM host and boots isolated Docker-capable microVMs from immutable snapshots in sub-second time. `arena` is the cross-platform CLI (macOS or Linux) that drives `arenad` over a local Unix socket or remote mTLS TCP.
+
+```text
+  arena CLI (macOS / Linux)
+      │  Unix socket (SO_PEERCRED) or TCP + mTLS
+      ▼
+  arenad (Linux KVM host)
+      ├── jailer + Firecracker microVM (VM_UID 11000, cgroup v2, PID ns)
+      │     ├── /rootfs.ext4  (XFS/btrfs reflink from immutable template)
+      │     ├── /vol0..3.ext4 (opaque sparse ext4 virtio-blk persistent volumes)
+      │     └── vsock :52 ──► arena-agent (exec, read/write files, health)
+      ├── per-sandbox netns + nftables (default-deny egress)
+      │     └── DNAT 10.0.0.1 ──► 172.16.0.1 (sbsvc host caches + regallow)
+      └── arenad fwd helpers (on-demand 127.0.0.1 port forwards)
+```
+
+## Binaries
+
+| Binary | Platform | Role |
+|---|---|---|
+| `arena` | macOS / Linux | Client CLI (`create`, `ps`, `shell`, `exec`, `write`, `read`, `forward`, `destroy`, `image`, `ctx`, `tls`, `registry`) |
+| `arenad` | Linux | Host sandbox broker, HTTP/mTLS API server, TTL/quota reaper, Prometheus metrics (`127.0.0.1:9099`), `fwd` helper & `reclaim` |
+| `arena-agent` | Linux (guest) | In-guest vsock server (port 52) handling `health`, streaming `exec`, `write_file`, and `read_file` |
+| `regallow` | Linux | Pull-through Docker registry allowlist proxy (`172.16.0.1:5000` → `127.0.0.1:5001`) |
+| `template-build` | Linux | Renders guest config trees, generates volume drive definitions, and atomically publishes immutable templates |
+| `arena-gc` | Linux | Daily garbage collector for registry cache, language caches, old templates, and stale sandbox directories |
+
+## Quickstart (Client)
+
+### 1. Build the CLI
+
+```bash
+cargo build --bin arena
+# Binary at ./target/debug/arena (or use --release)
+```
+
+### 2. Configure a Remote Host (`~/.arena/config`)
+
+`~/.arena/config` uses SSH-config syntax (first matching value wins). Omit a host block to use the local Unix socket (`/run/arena/api.sock`).
+
+```sshconfig
+Host pc
+    HostName 192.168.1.42
+    Port 7443
+    TlsCa ~/certs/ca.crt
+    TlsCert ~/certs/client.crt
+    TlsKey ~/certs/client.key
+```
+
+Select a default host context (like `kubectx`):
+
+```bash
+arena ctx            # list configured hosts
+arena ctx pc         # set default host
+arena ctx -          # switch to previous host
+```
+
+### 3. Run Sandboxes
+
+```bash
+# List running sandboxes
+arena ps
+
+# Create a sandbox from the latest stable version of a template
+arena create --template base --name demo --ttl 600
+
+# Create with persistent sparse ext4 volumes (up to template volume_slots, default 4)
+arena create --template base --version 1.1.0 --name dev --ttl 1800 \
+  --persist work:/work \
+  --persist cache:/root/.cache
+
+# Open an interactive raw terminal (Ctrl-C goes to guest; exit or Ctrl-D leaves)
+arena shell dev
+
+# Run a command with live streaming output
+arena exec dev --cwd /work -- sh -c 'lsblk && docker info --format "{{.ServerVersion}}"'
+
+# Copy files in and out
+arena write dev /work/app.py ./app.py
+arena read dev /work/app.py > ./app.out.py
+
+# Expose a guest TCP port on host 127.0.0.1
+arena forward dev 8080
+
+# Destroy (cleanly unmounts persistent volumes, keeps {state_dir}/volumes/NAME.ext4)
+arena destroy dev
+```
+
+Sandboxes can be addressed by `--name`, full `sb-...` ID, or any unique prefix. Add `--json` to any command to output raw API JSON.
+
+### 4. Build & Boot Project Images
+
+Snapshot a local project directory (excluding `.git`, `target`, `node_modules`, `.venv`, `__pycache__`) on top of a pinned base template:
+
+```bash
+arena image build myapp:feature-auth --from base@1.1.0 --context .
+arena create --image myapp:feature-auth --name auth-test --ttl 600
+```
+
+## Documentation
+
+- [Architecture & Security Model](docs/architecture.md) — isolation layers, networking, sparse ext4 volumes, snapshot lifecycle, and trust boundaries.
+- [Host Operations & Template Building](docs/operations.md) — Linux host requirements, building/deploying `arenad`, mTLS setup, building Firecracker templates with volume slots, metrics, and GC.
+- [HTTP & Vsock API Reference](docs/api.md) — all `arenad` HTTP endpoints, error codes, streaming NDJSON protocol, and guest vsock messages.
+- [Backlog](BACKLOG.md) — tracked future improvements.
