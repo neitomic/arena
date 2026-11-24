@@ -21,7 +21,11 @@ impl ApiError {
     }
 
     pub fn checksum_mismatch() -> Self {
-        Self::new(400, "checksum_mismatch", "X-File-Sha256 does not match the body")
+        Self::new(
+            400,
+            "checksum_mismatch",
+            "X-File-Sha256 does not match the body",
+        )
     }
 
     pub fn machine_config_mismatch(message: impl Into<String>) -> Self {
@@ -61,7 +65,11 @@ impl ApiError {
     }
 
     pub fn file_too_large() -> Self {
-        Self::new(413, "file_too_large", "single write or requested read exceeds 64 MiB")
+        Self::new(
+            413,
+            "file_too_large",
+            "single write or requested read exceeds 64 MiB",
+        )
     }
 
     pub fn sandbox_limit(message: impl Into<String>) -> Self {

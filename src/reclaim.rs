@@ -112,7 +112,9 @@ fn delete_netns() -> io::Result<()> {
         if !name.starts_with("sb-") {
             continue;
         }
-        let _ = Command::new("ip").args(["netns", "del", name.as_ref()]).status();
+        let _ = Command::new("ip")
+            .args(["netns", "del", name.as_ref()])
+            .status();
     }
     Ok(())
 }

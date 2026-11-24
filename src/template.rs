@@ -98,9 +98,8 @@ pub fn validate_spec(spec: &TemplateSpec) -> Result<(), ApiError> {
     Version::parse(&spec.version)
         .map_err(|err| ApiError::bad_request(format!("version: {err}")))?;
     if let Some(base) = &spec.base {
-        parse_name_version(base).map_err(|err| {
-            ApiError::bad_request(format!("base must be name@version ({err})"))
-        })?;
+        parse_name_version(base)
+            .map_err(|err| ApiError::bad_request(format!("base must be name@version ({err})")))?;
     }
     if spec.guest.mem_mib < 512 || spec.guest.vcpu == 0 {
         return Err(ApiError::bad_request(
@@ -188,16 +187,16 @@ pub fn load_catalog(templates_dir: &Path) -> Result<BTreeMap<String, Vec<Publish
     if !templates_dir.exists() {
         return Ok(out);
     }
-    for name_ent in fs::read_dir(templates_dir).map_err(|err| {
-        ApiError::bad_request(format!("templates dir: {err}"))
-    })? {
+    for name_ent in fs::read_dir(templates_dir)
+        .map_err(|err| ApiError::bad_request(format!("templates dir: {err}")))?
+    {
         let name_ent = name_ent.map_err(|err| ApiError::bad_request(err.to_string()))?;
         if !name_ent.path().is_dir() {
             continue;
         }
-        for ver_ent in fs::read_dir(name_ent.path()).map_err(|err| {
-            ApiError::bad_request(format!("template version dir: {err}"))
-        })? {
+        for ver_ent in fs::read_dir(name_ent.path())
+            .map_err(|err| ApiError::bad_request(format!("template version dir: {err}")))?
+        {
             let ver_ent = ver_ent.map_err(|err| ApiError::bad_request(err.to_string()))?;
             let manifest_path = ver_ent.path().join("manifest.json");
             if !manifest_path.is_file() {
@@ -251,7 +250,13 @@ pub fn resolve<'a>(
 mod tests {
     use super::*;
 
-    fn sample(name: &str, version: &str, base: Option<&str>, pkgs: &[&str], images: &[&str]) -> TemplateSpec {
+    fn sample(
+        name: &str,
+        version: &str,
+        base: Option<&str>,
+        pkgs: &[&str],
+        images: &[&str],
+    ) -> TemplateSpec {
         TemplateSpec {
             schema: 1,
             name: name.into(),
@@ -294,7 +299,13 @@ mod tests {
     #[test]
     fn merge_unions_packages_and_images() {
         let parent = sample("base", "1.0.0", None, &["curl", "git"], &[]);
-        let child = sample("compose", "1.0.0", Some("base@1.0.0"), &["git"], &["postgres:16"]);
+        let child = sample(
+            "compose",
+            "1.0.0",
+            Some("base@1.0.0"),
+            &["git"],
+            &["postgres:16"],
+        );
         let merged = merge_specs(&parent, &child);
         assert_eq!(merged.rootfs.packages, vec!["curl", "git"]);
         assert_eq!(merged.docker.images, vec!["postgres:16"]);
@@ -314,7 +325,10 @@ mod tests {
             Version::parse("1.10.0").unwrap(),
             Version::parse("1.11.0-rc.1").unwrap(),
         ];
-        assert_eq!(select_version(&versions, None).unwrap().to_string(), "1.10.0");
+        assert_eq!(
+            select_version(&versions, None).unwrap().to_string(),
+            "1.10.0"
+        );
         assert_eq!(
             select_version(&versions, Some("1.11.0-rc.1"))
                 .unwrap()

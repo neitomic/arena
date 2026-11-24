@@ -3,8 +3,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -141,8 +141,16 @@ fn handle_client(mut client: TcpStream, peer: SocketAddr, shared: &Shared) -> io
             Decision::Deny { status, .. } => {
                 shared.deny.fetch_add(1, Ordering::SeqCst);
                 write_counters(shared);
-                let body = if status == 503 { "registry is read-only\n" } else { "forbidden\n" };
-                let reason = if status == 503 { "Service Unavailable" } else { "Forbidden" };
+                let body = if status == 503 {
+                    "registry is read-only\n"
+                } else {
+                    "forbidden\n"
+                };
+                let reason = if status == 503 {
+                    "Service Unavailable"
+                } else {
+                    "Forbidden"
+                };
                 write!(
                     client,
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -154,7 +162,8 @@ fn handle_client(mut client: TcpStream, peer: SocketAddr, shared: &Shared) -> io
             Decision::Ping | Decision::Allow { .. } => {
                 shared.allow.fetch_add(1, Ordering::SeqCst);
                 write_counters(shared);
-                let mut upstream = TcpStream::connect_timeout(&shared.cfg.upstream, Duration::from_secs(2))?;
+                let mut upstream =
+                    TcpStream::connect_timeout(&shared.cfg.upstream, Duration::from_secs(2))?;
                 write_upstream(&mut upstream, &req)?;
                 io::copy(&mut upstream, &mut client)?;
                 Ok(())
@@ -192,7 +201,11 @@ fn write_upstream(stream: &mut TcpStream, req: &Request) -> io::Result<()> {
     if !saw_host {
         write!(stream, "Host: 127.0.0.1\r\n")?;
     }
-    write!(stream, "Content-Length: {}\r\nConnection: close\r\n\r\n", req.body.len())?;
+    write!(
+        stream,
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        req.body.len()
+    )?;
     stream.write_all(&req.body)?;
     stream.flush()
 }

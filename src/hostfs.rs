@@ -90,7 +90,10 @@ pub fn kvm_usable() -> Result<(), String> {
     // KVM_GET_API_VERSION is _IO(0xAE, 0x00) = 0xAE00.
     let rc = unsafe { libc::ioctl(dev.as_raw_fd(), 0xAE00) };
     if rc < 0 {
-        Err(format!("KVM_GET_API_VERSION: {}", io::Error::last_os_error()))
+        Err(format!(
+            "KVM_GET_API_VERSION: {}",
+            io::Error::last_os_error()
+        ))
     } else if rc == 12 {
         Ok(())
     } else {
@@ -99,8 +102,9 @@ pub fn kvm_usable() -> Result<(), String> {
 }
 
 pub fn clocksource_is_tsc() -> Result<(), String> {
-    let text = fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")
-        .map_err(|err| format!("clocksource: {err}"))?;
+    let text =
+        fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")
+            .map_err(|err| format!("clocksource: {err}"))?;
     if text.trim() == "tsc" {
         Ok(())
     } else {

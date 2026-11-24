@@ -201,7 +201,10 @@ pub fn template_dirs_to_remove(templates: &Path, live: &[String]) -> io::Result<
     for item in live {
         if let Some((name, version)) = item.split_once('@') {
             if let Ok(version) = Version::parse(version) {
-                live_by_name.entry(name.to_string()).or_default().push(version);
+                live_by_name
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(version);
             }
         }
     }
@@ -237,7 +240,11 @@ pub fn template_dirs_to_remove(templates: &Path, live: &[String]) -> io::Result<
     Ok(doomed)
 }
 
-pub fn stale_sandbox_dirs(sandboxes: &Path, max_age: Duration, now: SystemTime) -> io::Result<Vec<PathBuf>> {
+pub fn stale_sandbox_dirs(
+    sandboxes: &Path,
+    max_age: Duration,
+    now: SystemTime,
+) -> io::Result<Vec<PathBuf>> {
     let mut doomed = Vec::new();
     if !sandboxes.is_dir() {
         return Ok(doomed);
@@ -297,7 +304,10 @@ pub fn execute(opts: &GcOptions) -> Result<Vec<PathBuf>, String> {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
     fs::write(&opts.readonly_flag, "1\n").map_err(|err| err.to_string())?;
-    wait_inflight(&opts.inflight_path, Duration::from_secs(if opts.manage_systemd { 30 } else { 0 }));
+    wait_inflight(
+        &opts.inflight_path,
+        Duration::from_secs(if opts.manage_systemd { 30 } else { 0 }),
+    );
     if opts.manage_systemd {
         let _ = Command::new("systemctl")
             .args(["stop", "arenad-registry"])
@@ -360,7 +370,8 @@ pub fn execute(opts: &GcOptions) -> Result<Vec<PathBuf>, String> {
         }
     }
     let sandboxes = opts.state_dir.join("sandboxes");
-    let live = live_template_refs(&sandboxes);
+    let mut live = live_template_refs(&sandboxes);
+    live.extend(crate::image::parent_pins(&opts.state_dir.join("images")));
     for path in template_dirs_to_remove(&opts.state_dir.join("templates"), &live)
         .map_err(|err| err.to_string())?
     {
@@ -376,7 +387,12 @@ pub fn execute(opts: &GcOptions) -> Result<Vec<PathBuf>, String> {
     Ok(removed)
 }
 
-fn trim_language(root: &Path, kind: LangKind, cap: u64, removed: &mut Vec<PathBuf>) -> Result<(), String> {
+fn trim_language(
+    root: &Path,
+    kind: LangKind,
+    cap: u64,
+    removed: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     if !root.is_dir() {
         return Ok(());
     }
@@ -551,6 +567,60 @@ mod tests {
         assert!(!dir.join("templates/base/1.1.0").is_dir());
         assert!(!dir.join("sandboxes/sb-stale").exists());
         assert!(!dir.join("sandboxes/sb-live").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_keeps_a_template_pinned_by_an_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "arena-gc-img-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for version in ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"] {
+            fs::create_dir_all(dir.join(format!("templates/python/{version}"))).unwrap();
+        }
+        let image = dir.join("images/myapp/feature-auth");
+        fs::create_dir_all(&image).unwrap();
+        fs::write(
+            image.join("manifest.json"),
+            r#"{
+                "schema": 1,
+                "name": "myapp",
+                "tag": "feature-auth",
+                "parent": "python@1.0.0",
+                "context_sha256": "abc",
+                "built_at": "2026-11-22T00:00:00Z",
+                "mem_mib": 4096,
+                "vcpu": 2,
+                "firecracker_version": "v1.12.1",
+                "kernel_build": "fc-6.1-docker1"
+            }"#,
+        )
+        .unwrap();
+        let opts = GcOptions {
+            state_dir: dir.clone(),
+            registry_cap: 50 * 1024 * 1024 * 1024,
+            lang_cap: 10 * 1024 * 1024 * 1024,
+            devpi_cap: 10 * 1024 * 1024 * 1024,
+            manage_systemd: false,
+            readonly_flag: dir.join("registry.readonly"),
+            inflight_path: dir.join("missing-inflight"),
+            ensure_init: None,
+            devpi_init: None,
+            passwd_file: None,
+            sandbox_max_age: Duration::from_secs(3600),
+            now: SystemTime::now(),
+        };
+        execute(&opts).unwrap();
+        assert!(dir.join("templates/python/1.0.0").is_dir());
+        assert!(!dir.join("templates/python/1.1.0").is_dir());
+        assert!(dir.join("templates/python/1.2.0").is_dir());
+        assert!(dir.join("templates/python/1.4.0").is_dir());
         let _ = fs::remove_dir_all(&dir);
     }
 

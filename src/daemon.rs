@@ -1,14 +1,15 @@
 use std::fs;
 use std::io;
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use nix::unistd::{chown, Gid};
+use nix::unistd::{Gid, chown};
 
 use crate::api;
 use crate::auth;
@@ -18,6 +19,7 @@ use crate::metrics;
 use crate::quota::QuotaState;
 use crate::reclaim;
 use crate::runtime::{self, App};
+use crate::tls::{self, PreparedTcp};
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -138,6 +140,15 @@ pub fn run(config: Config, degraded: bool) -> Result<(), ApiError> {
     runtime::startup_checks(&config, degraded)?;
     reclaim::reclaim(&config, true)
         .map_err(|err| ApiError::bad_request(format!("reclaim: {err}")))?;
+    let tcp = match tls::prepare(&config)? {
+        Some(prepared) => {
+            let listener = TcpListener::bind(&prepared.listen)
+                .map_err(|err| ApiError::bad_request(format!("bind {}: {err}", prepared.listen)))?;
+            eprintln!("arenad tls listening on {}", prepared.listen);
+            Some((listener, prepared))
+        }
+        None => None,
+    };
     let app = Arc::new(App::new(config.clone(), degraded));
     STOP.store(false, Ordering::SeqCst);
     install_signals();
@@ -149,10 +160,11 @@ pub fn run(config: Config, degraded: bool) -> Result<(), ApiError> {
     let reaper = thread::spawn(move || background_loops(reap_app));
     let metrics_app = Arc::clone(&app);
     let metrics = thread::spawn(move || metrics_loop(metrics_app));
-    eprintln!(
-        "arenad listening on {}",
-        config.paths.api_sock.display()
-    );
+    if let Some((listener, prepared)) = tcp {
+        let app = Arc::clone(&app);
+        thread::spawn(move || accept_tls(app, listener, prepared));
+    }
+    eprintln!("arenad listening on {}", config.paths.api_sock.display());
     while !STOP.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -175,9 +187,45 @@ pub fn run(config: Config, degraded: bool) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn accept_tls(app: Arc<App>, listener: TcpListener, prepared: PreparedTcp) {
+    let _ = listener.set_nonblocking(true);
+    while !STOP.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((tcp, peer)) => {
+                let app = Arc::clone(&app);
+                let prepared = prepared.clone();
+                thread::spawn(move || {
+                    if let Err(err) = serve_tls_conn(&app, tcp, &prepared) {
+                        eprintln!("arenad tls {peer}: {err}");
+                    }
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                eprintln!("arenad tls accept: {err}");
+                return;
+            }
+        }
+    }
+}
+
+fn serve_tls_conn(
+    app: &Arc<App>,
+    tcp: std::net::TcpStream,
+    prepared: &PreparedTcp,
+) -> io::Result<()> {
+    let mut stream = tls::accept(prepared, tcp)?;
+    api::serve_tls(app, &mut stream)
+}
+
 fn install_signals() {
     unsafe {
-        libc::signal(libc::SIGTERM, handle_stop as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            handle_stop as *const () as libc::sighandler_t,
+        );
         libc::signal(libc::SIGINT, handle_stop as *const () as libc::sighandler_t);
     }
 }
@@ -259,8 +307,8 @@ fn metrics_loop(app: Arc<App>) {
     while !STOP.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut sock, _)) => {
-                let counters = std::fs::read_to_string("/run/arena/registry.counters")
-                    .unwrap_or_default();
+                let counters =
+                    std::fs::read_to_string("/run/arena/registry.counters").unwrap_or_default();
                 let (allow, deny) = metrics::read_registry_counters(&counters);
                 let body = app.metrics.render_with(allow, deny);
                 let resp = format!(

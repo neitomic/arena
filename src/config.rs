@@ -13,6 +13,10 @@ pub struct Config {
     pub paths: Paths,
     #[serde(default)]
     pub auth: Auth,
+    #[serde(default)]
+    pub tcp: Tcp,
+    #[serde(default)]
+    pub tls: TlsFiles,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,6 +84,22 @@ fn default_gids() -> Vec<String> {
     vec!["arena-agents".to_string()]
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Tcp {
+    #[serde(default)]
+    pub listen: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TlsFiles {
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    #[serde(default)]
+    pub client_ca: Option<PathBuf>,
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -118,15 +138,16 @@ impl Default for Config {
             limits: Limits::default(),
             paths: Paths::default(),
             auth: Auth::default(),
+            tcp: Tcp::default(),
+            tls: TlsFiles::default(),
         }
     }
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ApiError> {
-        let text = fs::read_to_string(path).map_err(|err| {
-            ApiError::bad_request(format!("reading {}: {err}", path.display()))
-        })?;
+        let text = fs::read_to_string(path)
+            .map_err(|err| ApiError::bad_request(format!("reading {}: {err}", path.display())))?;
         toml::from_str(&text).map_err(|err| ApiError::bad_request(format!("config: {err}")))
     }
 }
@@ -175,6 +196,8 @@ mod tests {
         assert_eq!(cfg.limits.max_ttl_s, 7_200);
         assert_eq!(cfg.limits.rootfs_quota_bytes, 12_884_901_888);
         assert_eq!(cfg.auth.allowed_gids, vec!["arena-agents".to_string()]);
+        assert!(cfg.tcp.listen.is_none());
+        assert!(cfg.tls.cert.is_none());
     }
 
     #[test]

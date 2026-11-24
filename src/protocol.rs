@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path};
 
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -135,9 +135,13 @@ pub fn read_request_line(reader: &mut impl BufRead) -> io::Result<GuestRequest> 
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
     if n == 0 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty request"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty request",
+        ));
     }
-    serde_json::from_str(line.trim_end()).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    serde_json::from_str(line.trim_end())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 pub fn write_event(writer: &mut impl Write, event: &GuestEvent) -> io::Result<()> {

@@ -76,7 +76,11 @@ impl Metrics {
     }
 
     pub fn remove_rootfs(&self, sandbox_id: &str) {
-        self.inner.lock().expect("metrics").rootfs.remove(sandbox_id);
+        self.inner
+            .lock()
+            .expect("metrics")
+            .rootfs
+            .remove(sandbox_id);
     }
 
     pub fn registry(&self, allow: bool) {
@@ -147,9 +151,7 @@ fn render_hist(out: &mut String, name: &str, hist: &Hist) {
     let mut cumulative = 0;
     for (idx, bound) in BUCKETS.iter().enumerate() {
         cumulative += hist.buckets[idx];
-        out.push_str(&format!(
-            "{name}_bucket{{le=\"{bound}\"}} {cumulative}\n"
-        ));
+        out.push_str(&format!("{name}_bucket{{le=\"{bound}\"}} {cumulative}\n"));
     }
     cumulative += hist.inf;
     out.push_str(&format!("{name}_bucket{{le=\"+Inf\"}} {cumulative}\n"));

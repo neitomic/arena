@@ -54,11 +54,7 @@ impl Response {
     }
 
     pub fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
-        write!(
-            writer,
-            "HTTP/1.1 {} {}\r\n",
-            self.status, self.reason
-        )?;
+        write!(writer, "HTTP/1.1 {} {}\r\n", self.status, self.reason)?;
         for (k, v) in &self.headers {
             write!(writer, "{k}: {v}\r\n")?;
         }
@@ -234,7 +230,11 @@ pub fn put_json(sock_path: &std::path::Path, url_path: &str, body: &[u8]) -> io:
     read_response(&mut reader)
 }
 
-pub fn patch_json(sock_path: &std::path::Path, url_path: &str, body: &[u8]) -> io::Result<Incoming> {
+pub fn patch_json(
+    sock_path: &std::path::Path,
+    url_path: &str,
+    body: &[u8],
+) -> io::Result<Incoming> {
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(sock_path)?;
     write!(
@@ -397,7 +397,9 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut chunked = Chunked::start(&mut buf, "application/x-ndjson").unwrap();
-            chunked.write_chunk(b"{\"stream\":\"stdout\",\"data\":\"hi\"}\n").unwrap();
+            chunked
+                .write_chunk(b"{\"stream\":\"stdout\",\"data\":\"hi\"}\n")
+                .unwrap();
             chunked.finish().unwrap();
         }
         let incoming = read_response(&mut Cursor::new(buf)).unwrap();

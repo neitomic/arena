@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -10,11 +10,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
-use nix::unistd::{chown, Gid, Uid};
+use nix::unistd::{Gid, Uid, chown};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ulid::Ulid;
 
+use crate::VM_GID;
+use crate::VM_UID;
 use crate::config::{Config, Limits};
 use crate::error::ApiError;
 use crate::hostfs;
@@ -25,8 +27,6 @@ use crate::netns::{self, Slot};
 use crate::protocol::GuestRequest;
 use crate::quota::{self, QuotaState};
 use crate::template::{self, Published};
-use crate::VM_GID;
-use crate::VM_UID;
 
 pub const COMPILED_PINS: &str = include_str!("../deploy/VERSION");
 
@@ -53,9 +53,12 @@ pub struct ForwardMeta {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateBody {
+    #[serde(default)]
     pub template: String,
     #[serde(default)]
     pub template_version: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
     #[serde(default)]
     pub mem_mib: Option<u32>,
     #[serde(default)]
@@ -165,7 +168,45 @@ impl Published {
     }
 }
 
-pub fn create(app: &Arc<App>, body: CreateBody) -> Result<Created, ApiError> {
+#[derive(Debug)]
+struct ImageLaunch {
+    name: String,
+    tag: String,
+    parent: String,
+    context_sha256: String,
+    dir: PathBuf,
+}
+
+fn resolve_image_launch(
+    state_dir: &Path,
+    body: &CreateBody,
+) -> Result<Option<ImageLaunch>, ApiError> {
+    let Some(raw) = body.image.as_deref() else {
+        return Ok(None);
+    };
+    if !body.template.is_empty() || body.template_version.is_some() {
+        return Err(ApiError::bad_request("pass image or template, not both"));
+    }
+    let reference = crate::image::parse_ref(raw)?;
+    let catalog = crate::image::load_catalog(&state_dir.join("images"))?;
+    let image = crate::image::resolve(&catalog, &reference)?;
+    Ok(Some(ImageLaunch {
+        name: image.manifest.name.clone(),
+        tag: image.manifest.tag.clone(),
+        parent: image.manifest.parent.clone(),
+        context_sha256: image.manifest.context_sha256.clone(),
+        dir: image.dir.clone(),
+    }))
+}
+
+pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError> {
+    let image = resolve_image_launch(&app.config.paths.state_dir, &body)?;
+    if let Some(image) = &image {
+        let (name, version) = template::parse_name_version(&image.parent)
+            .map_err(|err| ApiError::bad_request(format!("image parent: {err}")))?;
+        body.template = name;
+        body.template_version = Some(version.to_string());
+    }
     let catalog = template::load_catalog(&app.config.paths.state_dir.join("templates"))?;
     let live: Vec<u32> = app
         .sandboxes
@@ -205,14 +246,40 @@ pub fn create(app: &Arc<App>, body: CreateBody) -> Result<Created, ApiError> {
         let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, None);
         return Err(err);
     }
+    let pid = read_jail_pid(&jail_root);
+    if let Some(image) = &image {
+        let files = match crate::image::read_context(&image.dir) {
+            Ok(files) => files,
+            Err(err) => {
+                let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
+                return Err(err);
+            }
+        };
+        if let Err(err) = install_context(&jail_root.join("vsock.sock"), &files) {
+            let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
+            return Err(err);
+        }
+    }
     let ready_ms = started.elapsed().as_millis() as u64;
     let now = Utc::now();
     let expires = now + chrono::Duration::seconds(ttl as i64);
+    let (template_name, template_version, spec_sha256) = match &image {
+        Some(image) => (
+            image.name.clone(),
+            image.tag.clone(),
+            image.context_sha256.clone(),
+        ),
+        None => (
+            published.manifest.name.clone(),
+            published.manifest.version.clone(),
+            published.manifest.spec_sha256.clone(),
+        ),
+    };
     let meta = Meta {
         sandbox_id: id.clone(),
-        template: published.manifest.name.clone(),
-        template_version: published.manifest.version.clone(),
-        spec_sha256: published.manifest.spec_sha256.clone(),
+        template: template_name,
+        template_version,
+        spec_sha256,
         slot: slot.index,
         mem_mib: mem,
         vcpu,
@@ -221,7 +288,6 @@ pub fn create(app: &Arc<App>, body: CreateBody) -> Result<Created, ApiError> {
         pid: 0,
         forwards: Vec::new(),
     };
-    let pid = read_jail_pid(&jail_root);
     let mut meta = meta;
     meta.pid = pid;
     if let Err(err) = fs::write(
@@ -231,7 +297,8 @@ pub fn create(app: &Arc<App>, body: CreateBody) -> Result<Created, ApiError> {
         let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
         return Err(ApiError::bad_request(err.to_string()));
     }
-    let _ = std::os::unix::fs::symlink(jail_root.join("vsock.sock"), sandbox_dir.join("vsock.sock"));
+    let _ =
+        std::os::unix::fs::symlink(jail_root.join("vsock.sock"), sandbox_dir.join("vsock.sock"));
     app.sandboxes.lock().expect("sandboxes").insert(
         id.clone(),
         Sandbox {
@@ -239,7 +306,8 @@ pub fn create(app: &Arc<App>, body: CreateBody) -> Result<Created, ApiError> {
             busy: false,
         },
     );
-    app.metrics.set_sandboxes(app.sandboxes.lock().expect("sandboxes").len() as u64);
+    app.metrics
+        .set_sandboxes(app.sandboxes.lock().expect("sandboxes").len() as u64);
     app.metrics.observe_create(ready_ms as f64 / 1000.0);
     app.metrics.observe_ready(ready_ms as f64 / 1000.0);
     println!(
@@ -326,11 +394,16 @@ fn launch(
     };
     jail::spawn(&spec, &console).map_err(|err| ApiError::bad_request(format!("jailer: {err}")))?;
     let api = jail_root.join("api.sock");
-    wait_for(&api, Duration::from_millis(app.config.limits.agent_ready_timeout_ms))?;
-    hypervisor::load_snapshot(&api)
-        .map_err(|err| ApiError::agent_timeout_msg(err.to_string()))?;
+    wait_for(
+        &api,
+        Duration::from_millis(app.config.limits.agent_ready_timeout_ms),
+    )?;
+    hypervisor::load_snapshot(&api).map_err(|err| ApiError::agent_timeout_msg(err.to_string()))?;
     let vsock = jail_root.join("vsock.sock");
-    wait_for(&vsock, Duration::from_millis(app.config.limits.agent_ready_timeout_ms))?;
+    wait_for(
+        &vsock,
+        Duration::from_millis(app.config.limits.agent_ready_timeout_ms),
+    )?;
     let deadline = Instant::now() + Duration::from_millis(app.config.limits.agent_ready_timeout_ms);
     loop {
         match health_once(&vsock) {
@@ -486,6 +559,77 @@ fn teardown(
     Ok(())
 }
 
+fn guest_mkdir(vsock: &Path, dir: &str) -> Result<(), ApiError> {
+    let request = GuestRequest::Exec {
+        id: "img-mkdir".into(),
+        cmd: vec!["/bin/mkdir".into(), "-p".into(), dir.to_string()],
+        cwd: "/".into(),
+        env: BTreeMap::new(),
+        timeout_s: 30,
+    };
+    let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
+    let _ = guest.set_read_timeout(Some(Duration::from_secs(30)));
+    loop {
+        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+        if line.is_empty() {
+            return Err(ApiError::agent_timeout());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+        match value.get("type").and_then(|kind| kind.as_str()) {
+            Some("exit") => {
+                let code = value.get("code").and_then(|v| v.as_i64()).unwrap_or(1);
+                if code != 0 {
+                    return Err(ApiError::bad_request(format!("mkdir {dir} exited {code}")));
+                }
+                return Ok(());
+            }
+            Some("error") => {
+                return Err(ApiError::bad_request(
+                    value["message"].as_str().unwrap_or("mkdir failed"),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn install_context(vsock: &Path, files: &[crate::image::ContextFile]) -> Result<(), ApiError> {
+    let mut made = BTreeSet::new();
+    for (index, file) in files.iter().enumerate() {
+        let path = crate::image::guest_path(&file.path);
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            if !dir.is_empty() && made.insert(dir.to_string()) {
+                guest_mkdir(vsock, dir)?;
+            }
+        }
+        let request = GuestRequest::WriteFile {
+            id: format!("img-{index}"),
+            path,
+            size: file.bytes.len() as u64,
+            mode: file.mode,
+            offset: 0,
+            sha256: crate::protocol::sha256_hex(&file.bytes),
+        };
+        let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
+        let _ = guest.set_write_timeout(Some(Duration::from_secs(60)));
+        let _ = guest.set_read_timeout(Some(Duration::from_secs(60)));
+        guest
+            .write_all(&file.bytes)
+            .map_err(|_| ApiError::agent_timeout())?;
+        guest.flush().map_err(|_| ApiError::agent_timeout())?;
+        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+        if value.get("type").and_then(|kind| kind.as_str()) == Some("error") {
+            return Err(ApiError::bad_request(
+                value["message"].as_str().unwrap_or("guest write failed"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn guest_call(vsock: &Path, request: &GuestRequest) -> io::Result<UnixStream> {
     let mut stream = connect_guest(vsock)?;
     writeln!(stream, "{}", serde_json::to_string(request)?)?;
@@ -504,7 +648,10 @@ pub fn rootfs_quota(app: &App, id: &str) -> QuotaState {
     let Ok(meta) = fs::metadata(path) else {
         return QuotaState::Ok;
     };
-    let state = quota::quota_state(quota::allocated_bytes(&meta), app.config.limits.rootfs_quota_bytes);
+    let state = quota::quota_state(
+        quota::allocated_bytes(&meta),
+        app.config.limits.rootfs_quota_bytes,
+    );
     if let Ok(sandbox) = app.sandboxes.lock() {
         if let Some(sb) = sandbox.get(id) {
             app.metrics.set_rootfs(id, quota::allocated_bytes(&meta));
@@ -628,7 +775,10 @@ mod tests {
         let mut catalog = BTreeMap::new();
         catalog.insert(
             "compose".into(),
-            vec![published("1.0.0", "v1.12.1"), published("1.1.0-rc.1", "v1.12.1")],
+            vec![
+                published("1.0.0", "v1.12.1"),
+                published("1.1.0-rc.1", "v1.12.1"),
+            ],
         );
         let limits = Limits::default();
         let err = validate_create(
@@ -639,6 +789,7 @@ mod tests {
             &CreateBody {
                 template: "compose".into(),
                 template_version: None,
+                image: None,
                 mem_mib: Some(128),
                 vcpu: None,
                 ttl_s: None,
@@ -654,6 +805,7 @@ mod tests {
             &CreateBody {
                 template: "compose".into(),
                 template_version: None,
+                image: None,
                 mem_mib: None,
                 vcpu: None,
                 ttl_s: None,
@@ -700,5 +852,101 @@ mod tests {
         };
         assert!(event.to_line().contains("\"docker\":true"));
         let _ = protocol::sha256_hex(b"x");
+    }
+
+    #[test]
+    fn image_create_records_the_tag_and_boots_the_parent() {
+        let state = std::env::temp_dir().join(format!(
+            "arena-boot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&state);
+        let parent = state.join("templates/python/1.0.0");
+        fs::create_dir_all(&parent).unwrap();
+        for name in ["vmlinux", "rootfs.ext4", "snapshot", "mem"] {
+            fs::write(parent.join(name), b"x").unwrap();
+        }
+        fs::write(
+            parent.join("manifest.json"),
+            r#"{
+                "schema": 1,
+                "name": "python",
+                "version": "1.0.0",
+                "parent": null,
+                "spec_sha256": "s",
+                "artifact_sha256": "a",
+                "firecracker_version": "v1.12.1",
+                "kernel_build": "fc-6.1-docker1",
+                "kernel_sha256": "k",
+                "agent_version": "0.1.0",
+                "built_at": "2026-11-22T00:00:00Z",
+                "mem_mib": 4096,
+                "vcpu": 2,
+                "rootfs_bytes": 1,
+                "images": []
+            }"#,
+        )
+        .unwrap();
+        let reference = crate::image::parse_ref("myapp:feature-auth").unwrap();
+        crate::image::publish(
+            &state,
+            &reference,
+            "python@1.0.0",
+            &[crate::image::ContextFile {
+                path: "src/main.py".into(),
+                mode: 0o644,
+                bytes: b"print(1)\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        let body = CreateBody {
+            template: String::new(),
+            template_version: None,
+            image: Some("myapp:feature-auth".into()),
+            mem_mib: None,
+            vcpu: None,
+            ttl_s: None,
+        };
+        let image = resolve_image_launch(&state, &body).unwrap().unwrap();
+        assert_eq!(image.name, "myapp");
+        assert_eq!(image.tag, "feature-auth");
+        assert_eq!(image.parent, "python@1.0.0");
+        let (name, version) = template::parse_name_version(&image.parent).unwrap();
+        assert_eq!(name, "python");
+        assert_eq!(version.to_string(), "1.0.0");
+        let files = crate::image::read_context(&image.dir).unwrap();
+        assert_eq!(
+            crate::image::guest_path(&files[0].path),
+            "/work/src/main.py"
+        );
+        let both = CreateBody {
+            template: "python".into(),
+            template_version: None,
+            image: Some("myapp".into()),
+            mem_mib: None,
+            vcpu: None,
+            ttl_s: None,
+        };
+        assert_eq!(
+            resolve_image_launch(&state, &both).unwrap_err().code,
+            "bad_request"
+        );
+        let missing = CreateBody {
+            template: String::new(),
+            template_version: None,
+            image: Some("other".into()),
+            mem_mib: None,
+            vcpu: None,
+            ttl_s: None,
+        };
+        assert_eq!(
+            resolve_image_launch(&state, &missing).unwrap_err().code,
+            "unknown_template"
+        );
+        let _ = fs::remove_dir_all(&state);
     }
 }

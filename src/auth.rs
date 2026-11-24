@@ -88,10 +88,7 @@ fn read_starttime(pid: u32) -> io::Result<u64> {
 }
 
 pub fn lookup_gids(names: &[String]) -> Vec<u32> {
-    names
-        .iter()
-        .filter_map(|name| lookup_gid(name))
-        .collect()
+    names.iter().filter_map(|name| lookup_gid(name)).collect()
 }
 
 pub fn lookup_gid(name: &str) -> Option<u32> {

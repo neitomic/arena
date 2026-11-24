@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::AGENT_VERSION;
 use crate::config::VersionPins;
 use crate::error::ApiError;
 use crate::hostfs;
 use crate::quota;
 use crate::regallow;
 use crate::runtime::COMPILED_PINS;
-use crate::template::{self, hub_repository, Manifest, TemplateSpec};
-use crate::AGENT_VERSION;
+use crate::template::{self, Manifest, TemplateSpec, hub_repository};
 
 pub const GUEST_MAC: &str = "06:fc:00:00:00:02";
 pub const GUEST_ADDRESS: &str = "10.0.0.2/24";
@@ -31,7 +31,10 @@ pub fn guest_files(spec: &TemplateSpec) -> BTreeMap<String, String> {
         "etc/resolv.conf".into(),
         format!("nameserver {}\n", spec.proxy.dns),
     );
-    files.insert("etc/systemd/network/10-eth0.network".into(), eth0_network(&spec.proxy.dns));
+    files.insert(
+        "etc/systemd/network/10-eth0.network".into(),
+        eth0_network(&spec.proxy.dns),
+    );
     files.insert(
         "etc/apt/apt.conf.d/01arena-proxy".into(),
         format!("Acquire::http::Proxy \"{}\";\n", spec.proxy.apt),
@@ -40,14 +43,10 @@ pub fn guest_files(spec: &TemplateSpec) -> BTreeMap<String, String> {
         "etc/pip.conf".into(),
         format!(
             "[global]\nindex-url = {}\ntrusted-host = {}\n",
-            spec.proxy.pip,
-            spec.proxy.dns
+            spec.proxy.pip, spec.proxy.dns
         ),
     );
-    files.insert(
-        "etc/npmrc".into(),
-        format!("registry={}\n", spec.proxy.npm),
-    );
+    files.insert("etc/npmrc".into(), format!("registry={}\n", spec.proxy.npm));
     files.insert(
         "etc/environment".into(),
         format!("GOPROXY={}\nGOSUMDB=sum.golang.org\n", spec.proxy.goproxy),
@@ -153,26 +152,34 @@ pub fn publish(req: &PublishRequest) -> Result<Manifest, ApiError> {
     let parent_hash = parent_spec_hash(&req.state_dir, spec.base.as_deref())?;
     let merged = match spec.base.as_deref() {
         Some(pin) => {
-            let (name, version) = template::parse_name_version(pin)
-                .map_err(|err| ApiError::bad_request(err))?;
+            let (name, version) =
+                template::parse_name_version(pin).map_err(|err| ApiError::bad_request(err))?;
             let parent = load_parent_spec(&req.state_dir, &name, &version.to_string())?;
             template::merge_specs(&parent, &spec)
         }
         None => spec.clone(),
     };
-    for path in [&req.kernel, &req.agent, &req.rootfs, &req.snapshot, &req.mem] {
+    for path in [
+        &req.kernel,
+        &req.agent,
+        &req.rootfs,
+        &req.snapshot,
+        &req.mem,
+    ] {
         if !path.is_file() {
             return Err(ApiError::bad_request(format!("missing {}", path.display())));
         }
     }
-    let rootfs_meta = fs::metadata(&req.rootfs)
-        .map_err(|err| ApiError::bad_request(format!("rootfs: {err}")))?;
+    let rootfs_meta =
+        fs::metadata(&req.rootfs).map_err(|err| ApiError::bad_request(format!("rootfs: {err}")))?;
     let quota_bytes = 12_884_901_888u64;
     if quota::allocated_bytes(&rootfs_meta) > quota_bytes {
         return Err(ApiError::disk_quota());
     }
-    let kernel_sha = file_sha256(&req.kernel).map_err(|err| ApiError::bad_request(err.to_string()))?;
-    let agent_sha = file_sha256(&req.agent).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let kernel_sha =
+        file_sha256(&req.kernel).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let agent_sha =
+        file_sha256(&req.agent).map_err(|err| ApiError::bad_request(err.to_string()))?;
     let artifact = hash_files([&req.rootfs, &req.snapshot, &req.mem])
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
     let manifest = Manifest {
@@ -203,10 +210,10 @@ pub fn publish(req: &PublishRequest) -> Result<Manifest, ApiError> {
             manifest.name, manifest.version
         )));
     }
-    let staging = req.state_dir.join("staging").join(format!(
-        "{}-{}",
-        manifest.name, manifest.version
-    ));
+    let staging = req
+        .state_dir
+        .join("staging")
+        .join(format!("{}-{}", manifest.name, manifest.version));
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|err| ApiError::bad_request(err.to_string()))?;
     copy_file(&req.kernel, &staging.join("vmlinux"))?;
@@ -242,9 +249,8 @@ fn parent_spec_hash(state: &Path, base: Option<&str>) -> Result<Option<String>, 
         .join(name)
         .join(version.to_string())
         .join("manifest.json");
-    let text = fs::read_to_string(&path).map_err(|_| {
-        ApiError::unknown_template(format!("parent {pin} is not published"))
-    })?;
+    let text = fs::read_to_string(&path)
+        .map_err(|_| ApiError::unknown_template(format!("parent {pin} is not published")))?;
     let manifest: Manifest = serde_json::from_str(&text)
         .map_err(|err| ApiError::bad_request(format!("parent manifest: {err}")))?;
     Ok(Some(manifest.spec_sha256))
@@ -283,7 +289,11 @@ pub fn append_allowlist(path: &Path, images: &[String]) -> io::Result<()> {
 
 fn copy_file(from: &Path, to: &Path) -> Result<(), ApiError> {
     copy_sparse(from, to).map_err(|err| {
-        ApiError::bad_request(format!("copy {} -> {}: {err}", from.display(), to.display()))
+        ApiError::bad_request(format!(
+            "copy {} -> {}: {err}",
+            from.display(),
+            to.display()
+        ))
     })
 }
 
@@ -446,7 +456,11 @@ mod tests {
         copy_sparse(&src_path, &dst_path).unwrap();
         let meta = fs::metadata(&dst_path).unwrap();
         assert_eq!(meta.len(), len);
-        assert!(meta.blocks() * 512 < 1024 * 1024, "alloc {}", meta.blocks() * 512);
+        assert!(
+            meta.blocks() * 512 < 1024 * 1024,
+            "alloc {}",
+            meta.blocks() * 512
+        );
         let mut dst = File::open(&dst_path).unwrap();
         dst.seek(SeekFrom::Start(len - 1)).unwrap();
         let mut byte = [0u8; 1];
@@ -474,19 +488,21 @@ mod tests {
             files[".cargo/config.toml"],
             include_str!("../guest/rootfs/cargo-config.toml")
         );
-        assert_eq!(files[".cargo/config.toml"], files["root/.cargo/config.toml"]);
+        assert_eq!(
+            files[".cargo/config.toml"],
+            files["root/.cargo/config.toml"]
+        );
         assert!(!files.contains_key("etc/cargo/config.toml"));
         assert!(files["etc/docker/daemon.json"].contains("http://10.0.0.1:5000"));
         assert!(files["etc/apt/apt.conf.d/01arena-proxy"].contains("Acquire::http::Proxy"));
-        assert!(!files["etc/apt/apt.conf.d/01arena-proxy"]
-            .to_ascii_lowercase()
-            .contains("https"));
+        assert!(
+            !files["etc/apt/apt.conf.d/01arena-proxy"]
+                .to_ascii_lowercase()
+                .contains("https")
+        );
         assert!(files["etc/environment"].contains("GOSUMDB=sum.golang.org"));
         assert!(!files["etc/environment"].contains(",direct"));
-        assert_eq!(
-            include_str!("../guest/kernel/cmdline").trim(),
-            BOOT_ARGS
-        );
+        assert_eq!(include_str!("../guest/kernel/cmdline").trim(), BOOT_ARGS);
         let fragment = include_str!("../guest/kernel/docker.fragment");
         assert!(fragment.contains("CONFIG_BPF=y"));
         assert!(fragment.contains("CONFIG_CGROUP_BPF=y"));
@@ -551,11 +567,7 @@ mod tests {
         })
         .unwrap();
         assert!(node.images.iter().any(|image| image == "node:22"));
-        assert!(node
-            .parent
-            .as_deref()
-            .unwrap()
-            .starts_with("base@"));
+        assert!(node.parent.as_deref().unwrap().starts_with("base@"));
         let allow = fs::read_to_string(dir.join("registry/allowlist")).unwrap();
         assert!(allow.contains("library/node"));
         let _ = fs::remove_dir_all(&dir);
@@ -635,7 +647,10 @@ mod tests {
         assert!(argv.contains("--serverdir"));
         assert!(!argv.contains("--root-passwd"));
         assert!(!argv.contains("--restrict-modify"));
-        assert_eq!(fs::read_to_string(record.join("pass")).unwrap(), "s3cret-token");
+        assert_eq!(
+            fs::read_to_string(record.join("pass")).unwrap(),
+            "s3cret-token"
+        );
         assert!(server.join(".sqlite").is_file());
 
         let status = Command::new("python3")

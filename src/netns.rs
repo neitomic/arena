@@ -175,10 +175,7 @@ pub fn create(sandbox_id: &str, slot: &Slot) -> io::Result<()> {
             &slot.host_addr.to_string(),
         ],
     )?;
-    ip_ns(
-        sandbox_id,
-        &["sysctl", "-w", "net.ipv4.ip_forward=1"],
-    )?;
+    ip_ns(sandbox_id, &["sysctl", "-w", "net.ipv4.ip_forward=1"])?;
     nft_in_ns(sandbox_id, &sandbox_nft(slot))?;
     Ok(())
 }
@@ -255,9 +252,7 @@ mod tests {
     fn rules_allow_the_forward_dial_and_snat() {
         let rules = sandbox_nft(&slot(0));
         assert!(rules.contains("snat to 10.200.0.2"));
-        assert!(rules.contains(
-            "oifname \"tap0\" ip daddr 10.0.0.2 meta l4proto tcp accept"
-        ));
+        assert!(rules.contains("oifname \"tap0\" ip daddr 10.0.0.2 meta l4proto tcp accept"));
         assert!(rules.contains("oifname \"vg0\""));
         assert!(rules.contains("169.254.169.254 drop"));
         assert!(rules.contains("dport 3080"));

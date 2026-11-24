@@ -67,10 +67,7 @@ pub fn run_helper(netns: &Path, guest_port: u16) -> io::Result<()> {
     nix::sched::setns(file, CloneFlags::CLONE_NEWNET)
         .map_err(|err| io::Error::other(err.to_string()))?;
     let probe = format!("10.0.0.2:{guest_port}");
-    match TcpStream::connect_timeout(
-        &probe.parse().expect("addr"),
-        Duration::from_secs(1),
-    ) {
+    match TcpStream::connect_timeout(&probe.parse().expect("addr"), Duration::from_secs(1)) {
         Ok(stream) => drop(stream),
         Err(_) => {
             println!("closed");

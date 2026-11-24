@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::net::UnixStream;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,11 +11,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::protocol::{
-    self, lexical_write_path, sha256_hex, write_event, GuestEvent, GuestRequest,
-};
 use crate::AGENT_VERSION;
 use crate::MAX_CHUNK;
+use crate::protocol::{
+    self, GuestEvent, GuestRequest, lexical_write_path, sha256_hex, write_event,
+};
 
 const FLUSH_AT: usize = 16 * 1024;
 
@@ -102,7 +102,10 @@ fn read_line_raw<R: Read>(reader: &mut R) -> io::Result<String> {
         let n = reader.read(&mut byte)?;
         if n == 0 {
             if buf.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty request"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "empty request",
+                ));
             }
             break;
         }
@@ -157,9 +160,7 @@ fn write_file<W: Write>(
         fs::create_dir_all(parent)?;
     }
     let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .custom_flags(libc::O_NOFOLLOW);
+    opts.write(true).create(true).custom_flags(libc::O_NOFOLLOW);
     if offset == 0 {
         opts.truncate(true);
     }
@@ -185,21 +186,47 @@ fn write_file<W: Write>(
 
 fn safe_dest(path: &str) -> Result<PathBuf, String> {
     lexical_write_path(path)?;
-    let path = Path::new(path);
-    if path.exists() {
-        let canon = path.canonicalize().map_err(|err| err.to_string())?;
+    let full = Path::new(path);
+    if full.exists() {
+        let canon = full.canonicalize().map_err(|err| err.to_string())?;
         lexical_write_path(&canon.to_string_lossy())?;
         return Ok(canon);
     }
-    let parent = path.parent().ok_or_else(|| "missing parent".to_string())?;
-    let parent = parent
+    // Walk up to an existing ancestor and create the missing directories.
+    // A missing write root such as `/work` stops at `/`, which is rejected,
+    // so the root itself is never created.
+    let mut current = full.to_path_buf();
+    let mut pending = Vec::new();
+    let ancestor = loop {
+        let name = current
+            .file_name()
+            .ok_or_else(|| "missing file name".to_string())?
+            .to_os_string();
+        let parent = current
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| "parent does not exist".to_string())?;
+        pending.push(name);
+        if parent.exists() {
+            break parent.to_path_buf();
+        }
+        current = parent.to_path_buf();
+    };
+    let mut dir = ancestor
         .canonicalize()
         .map_err(|_| "parent does not exist".to_string())?;
-    lexical_write_path(&parent.to_string_lossy())?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| "missing file name".to_string())?;
-    Ok(parent.join(name))
+    lexical_write_path(&dir.to_string_lossy())?;
+    let mut parts: Vec<_> = pending.into_iter().rev().collect();
+    let file_name = parts.pop().ok_or_else(|| "missing file name".to_string())?;
+    for part in parts {
+        dir.push(&part);
+        if !dir.is_dir() {
+            fs::create_dir(&dir).map_err(|err| err.to_string())?;
+        }
+        dir = dir.canonicalize().map_err(|err| err.to_string())?;
+        lexical_write_path(&dir.to_string_lossy())?;
+    }
+    Ok(dir.join(file_name))
 }
 
 fn read_file<W: Write>(
@@ -545,5 +572,33 @@ mod tests {
             })
             .unwrap();
         assert!(text.contains("hi"));
+    }
+
+    #[test]
+    fn write_creates_nested_dirs_under_an_existing_root() {
+        let root = PathBuf::from(format!(
+            "/tmp/arena-safe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let guest = format!("{}/src/main.py", root.display());
+        let sha = sha256_hex(b"print(1)\n");
+        let req = format!(
+            "{{\"id\":\"w\",\"op\":\"write_file\",\"path\":\"{guest}\",\"size\":9,\"mode\":420,\"offset\":0,\"sha256\":\"{sha}\"}}\n"
+        );
+        let out = roundtrip(&req, b"print(1)\n");
+        assert!(out.contains("\"wrote\":9"), "{out}");
+        assert_eq!(fs::read(root.join("src/main.py")).unwrap(), b"print(1)\n");
+        if !Path::new("/work").exists() {
+            let err = safe_dest("/work/src/main.py").unwrap_err();
+            assert!(err.contains("outside") || err.contains("parent"), "{err}");
+            assert!(!Path::new("/work").exists());
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
