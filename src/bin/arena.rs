@@ -155,8 +155,8 @@ usage:
   arena [FLAGS] [HOST] destroy NAME
   arena [FLAGS] [HOST] image build NAME[:TAG] --from TEMPLATE@VERSION [--context DIR]
   arena ctx [NAME]
-  arena skill install [--target all|agents|claude|codex|grok] [--dir DIR]
-  arena skill uninstall [--target all|agents|claude|codex|grok] [--dir DIR]
+  arena skill install [--target all|agents|antigravity|claude|codex|grok] [--dir DIR]
+  arena skill uninstall [--target all|agents|antigravity|claude|codex|grok] [--dir DIR]
   arena skill show
   arena registry allow REPO [--state-dir DIR]
   arena tls init --dir DIR --san HOST [--san HOST]

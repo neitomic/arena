@@ -106,13 +106,13 @@ arena create --image myapp:feature-auth --name auth-test --ttl 600
 The operator skill ([`skills/arena/SKILL.md`](skills/arena/SKILL.md)) is embedded in the `arena` binary so coding agents (Claude Code, Codex, Grok, Antigravity, etc.) can learn how to operate Arena immediately after install:
 
 ```bash
-# Auto-detect installed agent directories (~/.agents, ~/.claude, ~/.codex, ~/.grok)
+# Auto-detect installed agent directories (~/.agents / Antigravity, ~/.claude, ~/.codex, ~/.grok)
 arena skill install
 
 # Or target specific agents / all of them / a custom skills directory
 arena skill install --target all
-arena skill install --target claude --target codex
-arena skill install --dir /path/to/skills
+arena skill install --target antigravity --target claude --target codex
+arena skill install --dir ~/.gemini/config/skills
 
 # Inspect or remove the skill
 arena skill show

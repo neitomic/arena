@@ -21,12 +21,12 @@ impl Target {
     pub fn parse(raw: &str) -> Result<Vec<Target>, String> {
         match raw.to_ascii_lowercase().as_str() {
             "all" => Ok(Self::ALL.to_vec()),
-            "agents" => Ok(vec![Target::Agents]),
+            "agents" | "antigravity" | "agy" | "gemini" => Ok(vec![Target::Agents]),
             "claude" => Ok(vec![Target::Claude]),
             "codex" => Ok(vec![Target::Codex]),
             "grok" => Ok(vec![Target::Grok]),
             other => Err(format!(
-                "unknown target {other:?} (expected all, agents, claude, codex, or grok)"
+                "unknown target {other:?} (expected all, agents, antigravity, claude, codex, or grok)"
             )),
         }
     }
@@ -46,11 +46,15 @@ impl Target {
 }
 
 /// Choose default targets when neither `--target` nor `--dir` is passed:
-/// every known agent root that already exists under `home`, or `~/.agents` if none exist.
+/// every known agent root that already exists under `home` (including `~/.gemini`
+/// mapping to `~/.agents`), or `~/.agents` if none exist.
 pub fn detect_targets(home: &Path) -> Vec<Target> {
     let found: Vec<Target> = Target::ALL
         .into_iter()
-        .filter(|t| t.root_dir(home).is_dir())
+        .filter(|t| match t {
+            Target::Agents => t.root_dir(home).is_dir() || home.join(".gemini").is_dir(),
+            _ => t.root_dir(home).is_dir(),
+        })
         .collect();
     if found.is_empty() {
         vec![Target::Agents]
@@ -119,6 +123,13 @@ mod tests {
         fs::create_dir_all(home.join(".claude")).unwrap();
         fs::create_dir_all(home.join(".codex")).unwrap();
         assert_eq!(detect_targets(&home), vec![Target::Claude, Target::Codex]);
+        fs::create_dir_all(home.join(".gemini")).unwrap();
+        assert_eq!(
+            detect_targets(&home),
+            vec![Target::Agents, Target::Claude, Target::Codex]
+        );
+        assert_eq!(Target::parse("antigravity").unwrap(), vec![Target::Agents]);
+        assert_eq!(Target::parse("agy").unwrap(), vec![Target::Agents]);
         let _ = fs::remove_dir_all(&home);
     }
 
