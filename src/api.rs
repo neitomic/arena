@@ -20,6 +20,7 @@ use crate::runtime::{self, App, Meta, Sandbox};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
     Create,
+    List,
     PublishImage,
     Exec { id: String },
     PutFile { id: String },
@@ -32,6 +33,9 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
     let method = method.to_ascii_uppercase();
     if method == "POST" && path == "/v1/sandboxes" {
         return Some(Route::Create);
+    }
+    if method == "GET" && path == "/v1/sandboxes" {
+        return Some(Route::List);
     }
     if method == "POST" && path == "/v1/images" {
         return Some(Route::PublishImage);
@@ -138,6 +142,7 @@ fn dispatch(app: &Arc<App>, req: &Request, stream: &mut impl Write) -> Result<()
     };
     match route {
         Route::Create => create(app, req, stream),
+        Route::List => list(app, stream),
         Route::PublishImage => publish_image(app, req, stream),
         Route::Exec { id } => exec(app, &id, req, stream),
         Route::PutFile { id } => put_file(app, &id, req, stream),
@@ -145,6 +150,17 @@ fn dispatch(app: &Arc<App>, req: &Request, stream: &mut impl Write) -> Result<()
         Route::Forward { id } => forward_port(app, &id, req, stream),
         Route::Delete { id } => delete(app, &id, stream),
     }
+}
+
+fn list(app: &App, stream: &mut impl Write) -> Result<(), ApiError> {
+    let body = {
+        let map = app.sandboxes.lock().expect("sandboxes");
+        let rows: Vec<&Meta> = map.values().map(|sandbox| &sandbox.meta).collect();
+        serde_json::to_string(&rows).expect("sandbox list")
+    };
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
 }
 
 fn publish_image(app: &Arc<App>, req: &Request, stream: &mut impl Write) -> Result<(), ApiError> {
@@ -461,8 +477,13 @@ fn forward_port(
 }
 
 fn delete(app: &App, id: &str, stream: &mut impl Write) -> Result<(), ApiError> {
-    let existed = runtime::destroy(app, id)?;
-    let body = json!({"destroyed": true, "existed": existed}).to_string();
+    let destroyed = runtime::destroy(app, id)?;
+    let body = json!({
+        "destroyed": true,
+        "existed": destroyed.existed,
+        "persist_error": destroyed.persist_error,
+    })
+    .to_string();
     Response::json(200, body)
         .write_to(stream)
         .map_err(|err| ApiError::bad_request(err.to_string()))
@@ -644,6 +665,8 @@ mod tests {
             expires_at: expires.into(),
             pid: 0,
             forwards: Vec::<ForwardMeta>::new(),
+            name: String::new(),
+            persists: Vec::new(),
         }
     }
 
@@ -687,6 +710,7 @@ mod tests {
     #[test]
     fn routes_match_the_api() {
         assert_eq!(route("POST", "/v1/sandboxes"), Some(Route::Create));
+        assert_eq!(route("GET", "/v1/sandboxes"), Some(Route::List));
         assert_eq!(route("POST", "/v1/images"), Some(Route::PublishImage));
         assert_eq!(
             route("POST", "/v1/sandboxes/sb-01/exec"),

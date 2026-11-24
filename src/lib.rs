@@ -25,15 +25,16 @@ pub mod gc;
 #[cfg(target_os = "linux")]
 pub mod hostfs;
 pub mod http_codec;
-pub mod image;
 #[cfg(target_os = "linux")]
 pub mod hypervisor;
+pub mod image;
 #[cfg(target_os = "linux")]
 pub mod jail;
 #[cfg(target_os = "linux")]
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod netns;
+pub mod present;
 pub mod protocol;
 #[cfg(target_os = "linux")]
 pub mod quota;
@@ -46,6 +47,7 @@ pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod template;
 pub mod tls;
+pub mod volume;
 
 pub const AGENT_VERSION: &str = "0.1.0";
 pub const MAX_CHUNK: u64 = 64 * 1024 * 1024;

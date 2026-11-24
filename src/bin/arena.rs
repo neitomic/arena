@@ -4,15 +4,28 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use arena::MAX_CHUNK;
 #[cfg(target_os = "linux")]
 use arena::build;
+use arena::config::{self, ClientConfig, ClientEndpoint, ClientFlags};
 use arena::http_codec::{self, Incoming};
+use arena::present::{self, Row};
 use arena::protocol;
 use arena::tls;
 
+struct Ui {
+    json: bool,
+}
+
+type Endpoint = ClientEndpoint;
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let (json, args) = pull_json(&raw);
+    let ui = Ui { json };
     let (endpoint, args) = match parse_global(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -26,13 +39,16 @@ fn main() {
     };
     let rest = &args[1..];
     let code = match cmd.as_str() {
-        "create" => create(&endpoint, rest),
-        "image" => image_cmd(&endpoint, rest),
-        "exec" => exec(&endpoint, rest),
-        "write" => write_cmd(&endpoint, rest),
-        "read" => read_cmd(&endpoint, rest),
-        "forward" => forward(&endpoint, rest),
-        "destroy" => destroy(&endpoint, rest),
+        "create" => create(&endpoint, &ui, rest),
+        "image" => image_cmd(&endpoint, &ui, rest),
+        "exec" => exec(&endpoint, &ui, rest),
+        "write" => write_cmd(&endpoint, &ui, rest),
+        "read" => read_cmd(&endpoint, &ui, rest),
+        "forward" => forward(&endpoint, &ui, rest),
+        "destroy" => destroy(&endpoint, &ui, rest),
+        "ps" | "list" => ps(&endpoint, &ui),
+        "shell" => shell(&endpoint, &ui, rest),
+        "ctx" => ctx(&ui, rest),
         "registry" => registry(rest),
         "tls" => tls_cmd(rest),
         _ => {
@@ -43,24 +59,28 @@ fn main() {
     exit(code);
 }
 
-enum Endpoint {
-    Unix(PathBuf),
-    Tls {
-        addr: String,
-        name: String,
-        ca: PathBuf,
-        cert: PathBuf,
-        key: PathBuf,
-    },
+fn pull_json(args: &[String]) -> (bool, Vec<String>) {
+    let mut json = false;
+    let mut out = Vec::new();
+    let mut passthrough = false;
+    for arg in args {
+        if !passthrough && arg == "--" {
+            passthrough = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if !passthrough && arg == "--json" {
+            json = true;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    (json, out)
 }
 
 fn parse_global(args: &[String]) -> Result<(Endpoint, Vec<String>), String> {
-    let mut sock = None;
-    let mut host = None;
-    let mut name = None;
-    let mut ca = None;
-    let mut cert = None;
-    let mut key = None;
+    let mut flags = ClientFlags::default();
+    let mut config = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -71,75 +91,74 @@ fn parse_global(args: &[String]) -> Result<(Endpoint, Vec<String>), String> {
             return Err(format!("{arg} needs a value"));
         };
         match arg {
-            "--sock" => sock = Some(PathBuf::from(value)),
-            "--host" => host = Some(value.clone()),
-            "--tls-name" => name = Some(value.clone()),
-            "--tls-ca" => ca = Some(PathBuf::from(value)),
-            "--tls-cert" => cert = Some(PathBuf::from(value)),
-            "--tls-key" => key = Some(PathBuf::from(value)),
+            "--config" => config = Some(PathBuf::from(value)),
+            "--sock" => flags.sock = Some(PathBuf::from(value)),
+            "--host" => flags.host = Some(value.clone()),
+            "--tls-name" => flags.name = Some(value.clone()),
+            "--tls-ca" => flags.ca = Some(value.clone()),
+            "--tls-cert" => flags.cert = Some(value.clone()),
+            "--tls-key" => flags.key = Some(value.clone()),
             other => return Err(format!("unknown argument {other}")),
         }
         i += 2;
     }
     let rest = args[i..].to_vec();
-    if sock.is_some() && host.is_some() {
-        return Err("pass either --sock or --host".into());
+    let (destination, rest) = config::take_destination(&rest, COMMANDS);
+    if let Some(destination) = destination {
+        if flags.host.is_some() {
+            return Err("pass the host name once, either before the command or with --host".into());
+        }
+        flags.host = Some(destination);
     }
-    if let Some(host) = host {
-        let name = name.unwrap_or(server_name_from_host(&host)?);
-        let ca = ca.ok_or("--host requires --tls-ca")?;
-        let cert = cert.ok_or("--host requires --tls-cert")?;
-        let key = key.ok_or("--host requires --tls-key")?;
-        return Ok((
-            Endpoint::Tls {
-                addr: host,
-                name,
-                ca,
-                cert,
-                key,
-            },
-            rest,
-        ));
+    if rest.first().map(String::as_str) == Some("ctx") {
+        return Ok((Endpoint::Unix(PathBuf::from("/run/arena/api.sock")), rest));
     }
-    if name.is_some() || ca.is_some() || cert.is_some() || key.is_some() {
-        return Err("--tls-ca, --tls-cert, --tls-key, and --tls-name require --host".into());
+    let loaded = match config::locate_client_config(config.as_deref())? {
+        Some(path) => ClientConfig::load(&path)?,
+        None => ClientConfig::default(),
+    };
+    if flags.host.is_none() && flags.sock.is_none() {
+        let saved =
+            config::arena_dir().and_then(|dir| config::read_context_name(&dir.join("current")));
+        if let Some(name) = config::default_host(&loaded.contexts(), saved.as_deref()) {
+            flags.host = Some(name);
+        }
     }
-    Ok((
-        Endpoint::Unix(sock.unwrap_or_else(|| PathBuf::from("/run/arena/api.sock"))),
-        rest,
-    ))
+    Ok((loaded.endpoint(&flags)?, rest))
 }
 
-fn server_name_from_host(host: &str) -> Result<String, String> {
-    if let Some(rest) = host.strip_prefix('[') {
-        let (name, port) = rest.split_once("]:").ok_or("--host expects [ipv6]:port")?;
-        if name.is_empty() || port.is_empty() {
-            return Err("--host expects [ipv6]:port".into());
-        }
-        return Ok(name.to_string());
-    }
-    let (name, port) = host.rsplit_once(':').ok_or("--host expects host:port")?;
-    if name.is_empty() || port.is_empty() {
-        return Err("--host expects host:port".into());
-    }
-    Ok(name.to_string())
-}
+const COMMANDS: &[&str] = &[
+    "create", "ps", "list", "shell", "exec", "write", "read", "forward", "destroy", "image", "ctx",
+    "registry", "tls",
+];
 
 fn usage() {
     eprintln!(
         "\
 usage:
-  arena [--sock PATH] create --template NAME [--version V] [--mem MIB] [--vcpu N] [--ttl SEC]
-  arena [--sock PATH] create --image NAME[:TAG] [--mem MIB] [--vcpu N] [--ttl SEC]
-  arena [--sock PATH] image build NAME[:TAG] --from TEMPLATE@VERSION [--context DIR]
-  arena --host HOST:PORT --tls-ca CA --tls-cert CERT --tls-key KEY [--tls-name NAME] create ...
-  arena [--sock PATH] exec ID [--cwd PATH] [--timeout SEC] -- CMD...
-  arena [--sock PATH] write ID GUEST_PATH LOCAL_FILE
-  arena [--sock PATH] read ID GUEST_PATH
-  arena [--sock PATH] forward ID GUEST_PORT
-  arena [--sock PATH] destroy ID
+  arena [FLAGS] [HOST] create --template NAME [--version V] [--name NAME] [--ttl SEC] [--persist NAME:DIR]
+  arena [FLAGS] [HOST] create --image NAME[:TAG] [--name NAME] [--ttl SEC] [--persist NAME:DIR]
+  arena [FLAGS] [HOST] ps
+  arena [FLAGS] [HOST] shell [NAME]
+  arena [FLAGS] [HOST] exec NAME [--cwd PATH] [--timeout SEC] -- CMD...
+  arena [FLAGS] [HOST] write NAME GUEST_PATH LOCAL_FILE
+  arena [FLAGS] [HOST] read NAME GUEST_PATH
+  arena [FLAGS] [HOST] forward NAME GUEST_PORT
+  arena [FLAGS] [HOST] destroy NAME
+  arena [FLAGS] [HOST] image build NAME[:TAG] --from TEMPLATE@VERSION [--context DIR]
+  arena ctx [NAME]
   arena registry allow REPO [--state-dir DIR]
-  arena tls init --dir DIR --san HOST [--san HOST]"
+  arena tls init --dir DIR --san HOST [--san HOST]
+
+NAME is a sandbox name, the long id, or a unique prefix of either.
+Output is text. --json prints the API JSON instead.
+arena ctx NAME sets the default host, like kubectx. arena ctx - switches back.
+shell is a terminal, so clear, top, and htop can use it. Ctrl-C goes to the guest.
+--persist NAME:DIR keeps that directory on the host. Destroy copies it out, and the next create with the same NAME copies it back. Repeat the flag for another directory.
+With no HOST, arena uses that default, or the only host in ~/.arena/config.
+  --config FILE   --host NAME|HOST:PORT   --sock PATH
+  --tls-ca CA --tls-cert CERT --tls-key KEY [--tls-name NAME]
+Host blocks use the same shape as ssh config. The first matching value wins."
     );
 }
 
@@ -200,15 +219,15 @@ fn tls_cmd(args: &[String]) -> i32 {
     }
 }
 
-fn image_cmd(endpoint: &Endpoint, args: &[String]) -> i32 {
+fn image_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     if args.first().map(String::as_str) != Some("build") {
         usage();
         return 2;
     }
-    image_build(endpoint, &args[1..])
+    image_build(endpoint, ui, &args[1..])
 }
 
-fn image_build(endpoint: &Endpoint, args: &[String]) -> i32 {
+fn image_build(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     let Some(name) = args.first() else {
         eprintln!("arena: image build requires NAME[:TAG]");
         return 2;
@@ -238,10 +257,23 @@ fn image_build(endpoint: &Endpoint, args: &[String]) -> i32 {
     };
     let body = arena::image::encode_request(&reference, &parent, &archive);
     let resp = exchange(endpoint, "POST", "/v1/images", &[], &body);
-    finish_json(resp)
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
+        return 1;
+    }
+    if ui.json {
+        println!("{}", String::from_utf8_lossy(&resp.body));
+        return 0;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+    let name = value["name"].as_str().unwrap_or(&reference.name);
+    let tag = value["tag"].as_str().unwrap_or(&reference.tag);
+    let parent = value["parent"].as_str().unwrap_or(&parent);
+    println!("{name}:{tag}  parent {parent}");
+    0
 }
 
-fn create(endpoint: &Endpoint, args: &[String]) -> i32 {
+fn create(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     let template = flag(args, "--template");
     let image = flag(args, "--image");
     let mut body = serde_json::Map::new();
@@ -289,15 +321,71 @@ fn create(endpoint: &Endpoint, args: &[String]) -> i32 {
             serde_json::json!(ttl.parse::<u64>().unwrap_or(0)),
         );
     }
+    if let Some(name) = flag(args, "--name") {
+        if let Err(err) = present::validate_name(&name) {
+            eprintln!("arena: {err}");
+            return 2;
+        }
+        body.insert("name".into(), serde_json::Value::String(name));
+    }
+    let mut persists = Vec::new();
+    for raw in flags(args, "--persist") {
+        match arena::volume::parse(&raw) {
+            Ok(spec) => persists.push(spec),
+            Err(err) => {
+                eprintln!("arena: {err}");
+                return 2;
+            }
+        }
+    }
+    if !persists.is_empty() {
+        body.insert(
+            "persists".into(),
+            serde_json::to_value(&persists).expect("persists"),
+        );
+    }
     let bytes = serde_json::Value::Object(body).to_string();
     let resp = exchange(endpoint, "POST", "/v1/sandboxes", &[], bytes.as_bytes());
-    finish_json(resp)
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
+        return 1;
+    }
+    if ui.json {
+        println!("{}", String::from_utf8_lossy(&resp.body));
+        return 0;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+    println!(
+        "{}",
+        present::format_created(
+            value["sandbox_id"].as_str().unwrap_or(""),
+            value["name"].as_str().unwrap_or(""),
+            value["template"].as_str().unwrap_or(""),
+            value["template_version"].as_str().unwrap_or(""),
+        )
+    );
+    0
 }
 
-fn exec(endpoint: &Endpoint, args: &[String]) -> i32 {
-    let Some(id) = args.first() else {
-        eprintln!("arena: exec requires a sandbox id");
+fn ps(endpoint: &Endpoint, ui: &Ui) -> i32 {
+    let Ok((raw, rows)) = fetch_list(endpoint, ui) else {
+        return 1;
+    };
+    if ui.json {
+        println!("{raw}");
+    } else {
+        print!("{}", present::format_ps(&rows));
+    }
+    0
+}
+
+fn exec(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    let Some(token) = args.first() else {
+        eprintln!("arena: exec requires a sandbox");
         return 2;
+    };
+    let Ok(id) = resolve_id(endpoint, ui, token) else {
+        return 1;
     };
     let (flags, cmd) = split_command(&args[1..]);
     if cmd.is_empty() {
@@ -321,30 +409,54 @@ fn exec(endpoint: &Endpoint, args: &[String]) -> i32 {
         &[],
         body.as_bytes(),
     );
-    if resp.status != 200 {
-        eprintln!("{}", String::from_utf8_lossy(&resp.body));
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
         return 1;
     }
     let text = String::from_utf8_lossy(&resp.body);
+    if ui.json {
+        println!("{text}");
+    }
     let mut code = 0;
     for line in text.lines() {
-        println!("{line}");
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         if value["error"]["code"] == "disk_quota" {
             code = 1;
+            if !ui.json {
+                eprintln!(
+                    "arena: {}",
+                    value["error"]["message"].as_str().unwrap_or("disk quota")
+                );
+            }
+        }
+        if let Some(data) = value.get("data").and_then(|v| v.as_str()) {
+            if !ui.json {
+                let stream = value["stream"].as_str().unwrap_or("stdout");
+                if stream == "stderr" {
+                    eprint!("{data}");
+                } else {
+                    print!("{data}");
+                }
+            }
         }
         if let Some(exit_code) = value.get("exit_code").and_then(|v| v.as_i64()) {
             code = exit_code as i32;
         }
     }
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
     code
 }
 
-fn write_cmd(endpoint: &Endpoint, args: &[String]) -> i32 {
-    let Some(id) = args.first() else {
+fn write_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    let Some(token) = args.first() else {
+        eprintln!("arena: write requires a sandbox");
         return 2;
+    };
+    let Ok(id) = resolve_id(endpoint, ui, token) else {
+        return 1;
     };
     let Some(guest_path) = args.get(1) else {
         return 2;
@@ -382,8 +494,8 @@ fn write_cmd(endpoint: &Endpoint, args: &[String]) -> i32 {
             ("X-File-Offset".to_string(), offset.to_string()),
         ];
         let resp = exchange(endpoint, "PUT", &target, &headers, &buf);
-        if resp.status != 200 {
-            eprintln!("{}", String::from_utf8_lossy(&resp.body));
+        if !ok_status(resp.status) {
+            show_failure(ui, &resp.body);
             return 1;
         }
         offset += n as u64;
@@ -391,13 +503,21 @@ fn write_cmd(endpoint: &Endpoint, args: &[String]) -> i32 {
             break;
         }
     }
-    println!("{{\"path\":\"{guest_path}\",\"wrote\":{offset}}}");
+    if ui.json {
+        println!("{{\"path\":\"{guest_path}\",\"wrote\":{offset}}}");
+    } else {
+        println!("wrote {offset} bytes to {guest_path}");
+    }
     0
 }
 
-fn read_cmd(endpoint: &Endpoint, args: &[String]) -> i32 {
-    let Some(id) = args.first() else {
+fn read_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    let Some(token) = args.first() else {
+        eprintln!("arena: read requires a sandbox");
         return 2;
+    };
+    let Ok(id) = resolve_id(endpoint, ui, token) else {
+        return 1;
     };
     let Some(guest_path) = args.get(1) else {
         return 2;
@@ -411,8 +531,8 @@ fn read_cmd(endpoint: &Endpoint, args: &[String]) -> i32 {
             percent_encode(guest_path)
         );
         let resp = exchange(endpoint, "GET", &target, &[], b"");
-        if resp.status != 200 {
-            eprintln!("{}", String::from_utf8_lossy(&resp.body));
+        if !ok_status(resp.status) {
+            show_failure(ui, &resp.body);
             return 1;
         }
         if out.write_all(&resp.body).is_err() {
@@ -431,9 +551,13 @@ fn read_cmd(endpoint: &Endpoint, args: &[String]) -> i32 {
     0
 }
 
-fn forward(endpoint: &Endpoint, args: &[String]) -> i32 {
-    let Some(id) = args.first() else {
+fn forward(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    let Some(token) = args.first() else {
+        eprintln!("arena: forward requires a sandbox");
         return 2;
+    };
+    let Ok(id) = resolve_id(endpoint, ui, token) else {
+        return 1;
     };
     let Some(port) = args.get(1).and_then(|raw| raw.parse::<u16>().ok()) else {
         eprintln!("arena: forward requires a guest port");
@@ -447,15 +571,478 @@ fn forward(endpoint: &Endpoint, args: &[String]) -> i32 {
         &[],
         body.as_bytes(),
     );
-    finish_json(resp)
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
+        return 1;
+    }
+    if ui.json {
+        println!("{}", String::from_utf8_lossy(&resp.body));
+        return 0;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+    let bind = value["host_bind"].as_str().unwrap_or("127.0.0.1");
+    let host_port = value["host_port"].as_u64().unwrap_or(0);
+    println!("{bind}:{host_port}");
+    0
 }
 
-fn destroy(endpoint: &Endpoint, args: &[String]) -> i32 {
-    let Some(id) = args.first() else {
+fn destroy(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    let Some(token) = args.first() else {
+        eprintln!("arena: destroy requires a sandbox");
         return 2;
     };
-    let resp = exchange(endpoint, "DELETE", &format!("/v1/sandboxes/{id}"), &[], b"");
-    finish_json(resp)
+    let Ok(row) = resolve_row(endpoint, ui, token) else {
+        return 1;
+    };
+    let resp = exchange(
+        endpoint,
+        "DELETE",
+        &format!("/v1/sandboxes/{}", row.sandbox_id),
+        &[],
+        b"",
+    );
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
+        return 1;
+    }
+    if ui.json {
+        println!("{}", String::from_utf8_lossy(&resp.body));
+        return 0;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+    let label = if row.name.is_empty() {
+        present::short_id(&row.sandbox_id).to_string()
+    } else {
+        row.name.clone()
+    };
+    if value["existed"].as_bool() == Some(false) {
+        println!("{label} is not running");
+    } else {
+        println!("destroyed {label}");
+    }
+    if let Some(err) = value["persist_error"]
+        .as_str()
+        .filter(|err| !err.is_empty())
+    {
+        eprintln!("arena: persistent directory was not saved: {err}");
+    }
+    0
+}
+
+fn shell(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    if args.len() > 1 {
+        eprintln!("arena: shell takes one sandbox");
+        return 2;
+    }
+    let Ok((raw, rows)) = fetch_list(endpoint, ui) else {
+        return 1;
+    };
+    let _ = raw;
+    let row = if let Some(token) = args.first() {
+        match present::resolve(&rows, token) {
+            Ok(row) => row.clone(),
+            Err(err) => {
+                eprintln!("arena: {err}");
+                return 1;
+            }
+        }
+    } else if rows.len() == 1 {
+        rows[0].clone()
+    } else if rows.is_empty() {
+        eprintln!("arena: no sandboxes");
+        return 1;
+    } else {
+        eprintln!("arena: name the sandbox");
+        return 1;
+    };
+    let label = if row.name.is_empty() {
+        present::short_id(&row.sandbox_id).to_string()
+    } else {
+        row.name.clone()
+    };
+    let id = row.sandbox_id;
+    let term = present::shell_term(&std::env::var("TERM").unwrap_or_default()).to_string();
+    let (rows, cols) = window_size();
+    let raw = RawTerm::enable();
+    let code = shell_session(endpoint, ui, &id, &label, &term, rows, cols);
+    drop(raw);
+    if code == 0 {
+        eprintln!();
+    }
+    code
+}
+
+fn shell_session(
+    endpoint: &Endpoint,
+    ui: &Ui,
+    id: &str,
+    label: &str,
+    term: &str,
+    rows: u16,
+    cols: u16,
+) -> i32 {
+    let started = guest_capture(
+        endpoint,
+        ui,
+        id,
+        vec![
+            "/bin/bash".into(),
+            "-c".into(),
+            present::shell_start_script().into(),
+            "shell".into(),
+            label.into(),
+            term.into(),
+            rows.to_string(),
+            cols.to_string(),
+        ],
+        20,
+    );
+    let (code, _) = match started {
+        Ok(captured) => captured,
+        Err(code) => return code,
+    };
+    if code != 0 {
+        return code;
+    }
+    let mut size = (rows, cols);
+    let mut off = 0u64;
+    loop {
+        match read_stdin(0) {
+            StdinRead::Eof => {
+                let _ = send_bytes(endpoint, ui, id, b"exit\n");
+                return 0;
+            }
+            StdinRead::Bytes(bytes) if !bytes.is_empty() => {
+                if send_bytes(endpoint, ui, id, &bytes) != 0 {
+                    return 1;
+                }
+            }
+            _ => {}
+        }
+        let (alive, grew) = match poll_shell(endpoint, ui, id, &mut off) {
+            Ok(state) => state,
+            Err(code) => return code,
+        };
+        if !alive {
+            return 0;
+        }
+        let now = window_size();
+        if now != size {
+            let _ = guest_capture(
+                endpoint,
+                ui,
+                id,
+                vec![
+                    "/bin/bash".into(),
+                    "-c".into(),
+                    present::shell_resize_script().into(),
+                    "shell".into(),
+                    now.0.to_string(),
+                    now.1.to_string(),
+                ],
+                10,
+            );
+            size = now;
+        }
+        if grew {
+            continue;
+        }
+        match read_stdin(80) {
+            StdinRead::Eof => {
+                let _ = send_bytes(endpoint, ui, id, b"exit\n");
+                return 0;
+            }
+            StdinRead::Bytes(bytes) if !bytes.is_empty() => {
+                if send_bytes(endpoint, ui, id, &bytes) != 0 {
+                    return 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn send_bytes(endpoint: &Endpoint, ui: &Ui, id: &str, bytes: &[u8]) -> i32 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let sent = guest_capture(
+        endpoint,
+        ui,
+        id,
+        vec![
+            "/bin/bash".into(),
+            "-c".into(),
+            present::shell_send_script().into(),
+            "shell".into(),
+            STANDARD.encode(bytes),
+        ],
+        30,
+    );
+    match sent {
+        Ok((0, _)) => 0,
+        Ok(_) => {
+            eprintln!("arena: shell closed");
+            1
+        }
+        Err(code) => code,
+    }
+}
+
+fn poll_shell(endpoint: &Endpoint, ui: &Ui, id: &str, off: &mut u64) -> Result<(bool, bool), i32> {
+    let (code, text) = guest_capture(
+        endpoint,
+        ui,
+        id,
+        vec![
+            "/bin/bash".into(),
+            "-c".into(),
+            present::shell_poll_script().into(),
+            "shell".into(),
+            off.to_string(),
+        ],
+        20,
+    )?;
+    if code != 0 {
+        return Err(code);
+    }
+    let Some((alive, size, rest)) = present::split_shell_poll(&text) else {
+        eprintln!("arena: bad shell poll");
+        return Err(1);
+    };
+    // `size` is the guest file length. The decoded text can differ when a
+    // chunk was not valid UTF-8, so the cursor follows the file, not `rest`.
+    let grew = size > *off || !rest.is_empty();
+    if !rest.is_empty() {
+        let mut out = io::stdout().lock();
+        if out.write_all(rest.as_bytes()).is_err() {
+            return Err(1);
+        }
+        let _ = out.flush();
+    }
+    if size >= *off {
+        *off = size;
+    }
+    Ok((alive, grew))
+}
+
+enum StdinRead {
+    Bytes(Vec<u8>),
+    Eof,
+    Timeout,
+}
+
+fn read_stdin(timeout_ms: i32) -> StdinRead {
+    let mut pollfd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+    if ready <= 0 {
+        return StdinRead::Timeout;
+    }
+    let mut buf = [0u8; 4096];
+    let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+    if n == 0 {
+        StdinRead::Eof
+    } else if n < 0 {
+        StdinRead::Timeout
+    } else {
+        StdinRead::Bytes(buf[..n as usize].to_vec())
+    }
+}
+
+fn window_size() -> (u16, u16) {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let fd = if unsafe { libc::isatty(1) } == 1 {
+        1
+    } else {
+        0
+    };
+    unsafe {
+        libc::ioctl(fd, libc::TIOCGWINSZ, &mut size);
+    }
+    let rows = if size.ws_row == 0 { 24 } else { size.ws_row };
+    let cols = if size.ws_col == 0 { 80 } else { size.ws_col };
+    (rows, cols)
+}
+
+struct RawTerm(libc::termios);
+
+impl RawTerm {
+    fn enable() -> Option<Self> {
+        if unsafe { libc::isatty(0) } != 1 {
+            return None;
+        }
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
+            return None;
+        }
+        let mut raw = saved;
+        unsafe { libc::cfmakeraw(&mut raw) };
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
+            return None;
+        }
+        Some(Self(saved))
+    }
+}
+
+impl Drop for RawTerm {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.0);
+        }
+    }
+}
+
+fn guest_capture(
+    endpoint: &Endpoint,
+    ui: &Ui,
+    id: &str,
+    cmd: Vec<String>,
+    timeout_s: u64,
+) -> Result<(i32, String), i32> {
+    let body = serde_json::json!({
+        "cmd": cmd,
+        "cwd": "/",
+        "timeout_s": timeout_s,
+    })
+    .to_string();
+    let resp = exchange(
+        endpoint,
+        "POST",
+        &format!("/v1/sandboxes/{id}/exec"),
+        &[],
+        body.as_bytes(),
+    );
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
+        return Err(1);
+    }
+    let text = String::from_utf8_lossy(&resp.body);
+    let mut stdout = String::new();
+    let mut code = 0;
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value["error"]["code"] == "disk_quota" {
+            if !ui.json {
+                eprintln!(
+                    "arena: {}",
+                    value["error"]["message"].as_str().unwrap_or("disk quota")
+                );
+            }
+            return Err(1);
+        }
+        if let Some(data) = value.get("data").and_then(|item| item.as_str()) {
+            if value["stream"].as_str() == Some("stderr") {
+                eprint!("{data}");
+            } else if value.get("stream").is_some() {
+                stdout.push_str(data);
+            }
+        }
+        if let Some(exit_code) = value.get("exit_code").and_then(|item| item.as_i64()) {
+            code = exit_code as i32;
+        }
+    }
+    let _ = io::stderr().flush();
+    Ok((code, stdout))
+}
+
+fn ctx(ui: &Ui, args: &[String]) -> i32 {
+    let path = match config::locate_client_config(None) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            eprintln!("arena: no config file; expected ~/.arena/config");
+            return 1;
+        }
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 2;
+        }
+    };
+    let loaded = match ClientConfig::load(&path) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 2;
+        }
+    };
+    let names = loaded.contexts();
+    let dir = match config::arena_dir() {
+        Some(dir) => dir,
+        None => {
+            eprintln!("arena: HOME is not set");
+            return 1;
+        }
+    };
+    let saved = config::read_context_name(&dir.join("current"));
+    if args.is_empty() {
+        let current = config::default_host(&names, saved.as_deref());
+        if ui.json {
+            let rows: Vec<serde_json::Value> = names
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "name": name,
+                        "current": current.as_deref() == Some(name.as_str()),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::Value::Array(rows));
+            return 0;
+        }
+        if names.is_empty() {
+            println!("no hosts");
+            return 0;
+        }
+        for name in &names {
+            if current.as_deref() == Some(name.as_str()) {
+                println!("* {name}");
+            } else {
+                println!("  {name}");
+            }
+        }
+        return 0;
+    }
+    if args.len() != 1 {
+        eprintln!("arena: ctx takes one host name");
+        return 2;
+    }
+    let name = if args[0] == "-" {
+        match config::read_context_name(&dir.join("previous")) {
+            Some(name) => name,
+            None => {
+                eprintln!("arena: no previous host");
+                return 1;
+            }
+        }
+    } else {
+        args[0].clone()
+    };
+    if !names.iter().any(|item| item == &name) {
+        eprintln!("arena: unknown host {name}");
+        return 1;
+    }
+    if let Err(err) = config::set_context(&dir, &name) {
+        eprintln!("arena: {err}");
+        return 1;
+    }
+    if !ui.json {
+        println!("{name}");
+    } else {
+        println!("{{\"name\":\"{name}\",\"current\":true}}");
+    }
+    0
 }
 
 fn registry(args: &[String]) -> i32 {
@@ -486,15 +1073,56 @@ fn registry(args: &[String]) -> i32 {
     }
 }
 
-fn finish_json(resp: Incoming) -> i32 {
-    let text = String::from_utf8_lossy(&resp.body);
-    if (200..300).contains(&resp.status) {
-        println!("{text}");
-        0
-    } else {
+fn ok_status(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+fn show_failure(ui: &Ui, body: &[u8]) {
+    let text = String::from_utf8_lossy(body);
+    if ui.json {
         eprintln!("{text}");
-        1
+        return;
     }
+    let msg = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| value["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| text.trim().to_string());
+    if msg.is_empty() {
+        eprintln!("arena: request failed");
+    } else {
+        eprintln!("arena: {msg}");
+    }
+}
+
+fn fetch_list(endpoint: &Endpoint, ui: &Ui) -> Result<(String, Vec<Row>), i32> {
+    let resp = exchange(endpoint, "GET", "/v1/sandboxes", &[], b"");
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
+        return Err(1);
+    }
+    let raw = String::from_utf8_lossy(&resp.body).into_owned();
+    match present::parse_list(&raw) {
+        Ok(rows) => Ok((raw, rows)),
+        Err(err) => {
+            eprintln!("arena: {err}");
+            Err(1)
+        }
+    }
+}
+
+fn resolve_row(endpoint: &Endpoint, ui: &Ui, token: &str) -> Result<Row, i32> {
+    let (_raw, rows) = fetch_list(endpoint, ui)?;
+    match present::resolve(&rows, token) {
+        Ok(row) => Ok(row.clone()),
+        Err(err) => {
+            eprintln!("arena: {err}");
+            Err(1)
+        }
+    }
+}
+
+fn resolve_id(endpoint: &Endpoint, ui: &Ui, token: &str) -> Result<String, i32> {
+    resolve_row(endpoint, ui, token).map(|row| row.sandbox_id)
 }
 
 enum Conn {
@@ -582,9 +1210,27 @@ fn endpoint_label(endpoint: &Endpoint) -> String {
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|pair| pair[0] == name)
-        .map(|pair| pair[1].clone())
+    flags(args, name).into_iter().next()
+}
+
+fn flags(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == name {
+            let Some(value) = args.get(index + 1) else {
+                break;
+            };
+            if value.starts_with("--") {
+                break;
+            }
+            out.push(value.clone());
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    out
 }
 
 fn split_command(args: &[String]) -> (&[String], Vec<String>) {

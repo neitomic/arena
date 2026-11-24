@@ -5,7 +5,9 @@ Requires=arenad-net.service
 
 [Service]
 Type=simple
-ExecStartPre=/usr/sbin/squid -z -f /etc/arena/squid.conf
+ExecStartPre=/bin/mkdir -p /var/lib/arena/httpcache /var/log/arenad
+ExecStartPre=/bin/chown -R proxy:proxy /var/lib/arena /var/log/arenad
+ExecStartPre=/usr/sbin/squid -N -z -f /etc/arena/squid.conf
 ExecStart=/usr/sbin/squid -N -f /etc/arena/squid.conf
 Restart=on-failure
 

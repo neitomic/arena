@@ -1,8 +1,8 @@
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::exit;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use arena::regallow::{self, ProxyConfig};
 
@@ -10,14 +10,14 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let listen = flag(&args, "--listen").unwrap_or_else(|| "172.16.0.1:5000".into());
     let upstream = flag(&args, "--upstream").unwrap_or_else(|| "127.0.0.1:5001".into());
-    let allowlist = flag(&args, "--allowlist")
-        .unwrap_or_else(|| "/var/lib/arena/registry/allowlist".into());
-    let readonly = flag(&args, "--readonly-flag")
-        .unwrap_or_else(|| "/run/arena/registry.readonly".into());
-    let counters = flag(&args, "--counters")
-        .unwrap_or_else(|| "/run/arena/registry.counters".into());
-    let inflight = flag(&args, "--inflight")
-        .unwrap_or_else(|| "/run/arena/registry.inflight".into());
+    let allowlist =
+        flag(&args, "--allowlist").unwrap_or_else(|| "/var/lib/arena/registry/allowlist".into());
+    let readonly =
+        flag(&args, "--readonly-flag").unwrap_or_else(|| "/run/arena/registry.readonly".into());
+    let counters =
+        flag(&args, "--counters").unwrap_or_else(|| "/run/arena/registry.counters".into());
+    let inflight =
+        flag(&args, "--inflight").unwrap_or_else(|| "/run/arena/registry.inflight".into());
     let listener = match TcpListener::bind(&listen) {
         Ok(listener) => listener,
         Err(err) => {

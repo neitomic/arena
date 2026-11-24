@@ -43,6 +43,12 @@ pub struct Meta {
     pub expires_at: String,
     pub pid: u32,
     pub forwards: Vec<ForwardMeta>,
+    /// User-chosen name. Empty when create was called without `--name`.
+    #[serde(default)]
+    pub name: String,
+    /// Directories copied out before destroy and back in on the next boot.
+    #[serde(default)]
+    pub persists: Vec<crate::volume::Persist>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -65,6 +71,10 @@ pub struct CreateBody {
     pub vcpu: Option<u32>,
     #[serde(default)]
     pub ttl_s: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub persists: Vec<crate::volume::Persist>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,11 +87,18 @@ pub struct Created {
     pub restore_ms: u64,
     pub ready_ms: u64,
     pub expires_at: String,
+    pub name: String,
+    pub persists: Vec<crate::volume::Persist>,
 }
 
 pub struct Sandbox {
     pub meta: Meta,
     pub busy: bool,
+}
+
+pub struct Destroyed {
+    pub existed: bool,
+    pub persist_error: Option<String>,
 }
 
 pub struct App {
@@ -222,6 +239,29 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
         &app.firecracker_pin,
         &body,
     )?;
+    let name = match body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => {
+            crate::present::validate_name(name).map_err(ApiError::bad_request)?;
+            let taken = app
+                .sandboxes
+                .lock()
+                .expect("sandboxes")
+                .values()
+                .any(|sandbox| sandbox.meta.name == name);
+            if taken {
+                return Err(ApiError::bad_request(format!("name {name} is in use")));
+            }
+            name.to_string()
+        }
+        None => String::new(),
+    };
+    let persists = normalize_persists(&body.persists)?;
+    ensure_volumes_free(app, &persists)?;
     let slot = allocate_slot(&app.sandboxes.lock().expect("sandboxes"))?;
     let id = format!("sb-{}", Ulid::new());
     let started = Instant::now();
@@ -260,6 +300,14 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
             return Err(err);
         }
     }
+    if let Err(err) = restore_persists(
+        &app.config.paths.state_dir,
+        &jail_root.join("vsock.sock"),
+        &persists,
+    ) {
+        let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
+        return Err(err);
+    }
     let ready_ms = started.elapsed().as_millis() as u64;
     let now = Utc::now();
     let expires = now + chrono::Duration::seconds(ttl as i64);
@@ -287,6 +335,8 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
         expires_at: expires.to_rfc3339_opts(SecondsFormat::Secs, true),
         pid: 0,
         forwards: Vec::new(),
+        name: name.clone(),
+        persists: persists.clone(),
     };
     let mut meta = meta;
     meta.pid = pid;
@@ -329,6 +379,8 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
         restore_ms: ready_ms,
         ready_ms,
         expires_at: meta.expires_at,
+        name,
+        persists,
     })
 }
 
@@ -407,7 +459,7 @@ fn launch(
     let deadline = Instant::now() + Duration::from_millis(app.config.limits.agent_ready_timeout_ms);
     loop {
         match health_once(&vsock) {
-            Ok(true) => return Ok(()),
+            Ok(true) => return configure_guest_link(&vsock),
             Ok(false) | Err(_) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -493,11 +545,294 @@ fn read_jail_pid(jail_root: &Path) -> u32 {
     0
 }
 
-pub fn destroy(app: &App, id: &str) -> Result<bool, ApiError> {
-    let removed = app.sandboxes.lock().expect("sandboxes").remove(id);
-    let Some(sandbox) = removed else {
-        return Ok(false);
+fn normalize_persists(
+    specs: &[crate::volume::Persist],
+) -> Result<Vec<crate::volume::Persist>, ApiError> {
+    let mut out = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    for spec in specs {
+        crate::present::validate_name(&spec.name).map_err(ApiError::bad_request)?;
+        crate::volume::validate_guest_dir(&spec.guest_path).map_err(ApiError::bad_request)?;
+        if !names.insert(spec.name.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "volume {} is listed twice",
+                spec.name
+            )));
+        }
+        if !paths.insert(spec.guest_path.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "persist dir {} is listed twice",
+                spec.guest_path
+            )));
+        }
+        out.push(spec.clone());
+    }
+    Ok(out)
+}
+
+fn ensure_volumes_free(app: &App, specs: &[crate::volume::Persist]) -> Result<(), ApiError> {
+    let live = app.sandboxes.lock().expect("sandboxes");
+    for spec in specs {
+        let taken = live.values().any(|sandbox| {
+            sandbox
+                .meta
+                .persists
+                .iter()
+                .any(|have| have.name == spec.name)
+        });
+        if taken {
+            return Err(ApiError::bad_request(format!(
+                "volume {} is in use",
+                spec.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn restore_persists(
+    state_dir: &Path,
+    vsock: &Path,
+    specs: &[crate::volume::Persist],
+) -> Result<(), ApiError> {
+    for spec in specs {
+        let stored = crate::volume::dir(state_dir, &spec.name);
+        if !stored.is_dir() {
+            continue;
+        }
+        let archive = std::env::temp_dir().join(format!("arena-volume-{}.tar", spec.name));
+        crate::volume::pack(&stored, &archive)
+            .map_err(|err| ApiError::bad_request(format!("pack volume {}: {err}", spec.name)))?;
+        let len = fs::metadata(&archive)
+            .map(|meta| meta.len())
+            .map_err(|err| ApiError::bad_request(err.to_string()))?;
+        if len > crate::volume::MAX_BYTES {
+            let _ = fs::remove_file(&archive);
+            return Err(ApiError::bad_request(format!(
+                "volume {} is larger than {} bytes",
+                spec.name,
+                crate::volume::MAX_BYTES
+            )));
+        }
+        let bytes = fs::read(&archive).map_err(|err| ApiError::bad_request(err.to_string()))?;
+        let _ = fs::remove_file(&archive);
+        if bytes.len() as u64 > crate::volume::MAX_BYTES {
+            return Err(ApiError::bad_request(format!(
+                "volume {} is larger than {} bytes",
+                spec.name,
+                crate::volume::MAX_BYTES
+            )));
+        }
+        let guest_tar = crate::volume::archive_in_guest(&spec.name, &spec.guest_path);
+        write_guest_bytes(vsock, &guest_tar, &bytes)?;
+        guest_exec(
+            vsock,
+            "vol-restore",
+            vec![
+                "/bin/bash".into(),
+                "-c".into(),
+                "set -eu; path=$1; archive=$2; rm -rf \"$path\"; mkdir -p \"$path\"; tar -C \"$path\" -xf \"$archive\"; rm -f \"$archive\"".into(),
+                "restore".into(),
+                spec.guest_path.clone(),
+                guest_tar,
+            ],
+            180,
+        )?;
+    }
+    Ok(())
+}
+
+fn save_persists(
+    state_dir: &Path,
+    vsock: &Path,
+    specs: &[crate::volume::Persist],
+) -> Result<(), ApiError> {
+    for spec in specs {
+        let guest_tar = crate::volume::archive_in_guest(&spec.name, &spec.guest_path);
+        guest_exec(
+            vsock,
+            "vol-save",
+            vec![
+                "/bin/bash".into(),
+                "-c".into(),
+                "set -eu; path=$1; archive=$2; mkdir -p \"$(dirname \"$archive\")\"; mkdir -p \"$path\"; tar -C \"$path\" -cf \"$archive\" .".into(),
+                "save".into(),
+                spec.guest_path.clone(),
+                guest_tar.clone(),
+            ],
+            180,
+        )?;
+        let bytes = read_guest_bytes(vsock, &guest_tar, crate::volume::MAX_BYTES)?;
+        let _ = guest_exec(
+            vsock,
+            "vol-rm",
+            vec!["/bin/rm".into(), "-f".into(), guest_tar],
+            30,
+        );
+        let archive = std::env::temp_dir().join(format!(
+            "arena-volume-{}-{}.tar",
+            spec.name,
+            std::process::id()
+        ));
+        fs::write(&archive, &bytes).map_err(|err| ApiError::bad_request(err.to_string()))?;
+        let dest = crate::volume::dir(state_dir, &spec.name);
+        let replaced = crate::volume::replace(&archive, &dest);
+        let _ = fs::remove_file(&archive);
+        replaced
+            .map_err(|err| ApiError::bad_request(format!("save volume {}: {err}", spec.name)))?;
+    }
+    Ok(())
+}
+
+fn guest_exec(vsock: &Path, id: &str, cmd: Vec<String>, timeout_s: u64) -> Result<(), ApiError> {
+    let request = GuestRequest::Exec {
+        id: id.into(),
+        cmd,
+        cwd: "/".into(),
+        env: BTreeMap::new(),
+        timeout_s,
     };
+    let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
+    let _ = guest.set_read_timeout(Some(Duration::from_secs(timeout_s.saturating_add(5))));
+    loop {
+        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+        if line.is_empty() {
+            return Err(ApiError::agent_timeout());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+        match value.get("type").and_then(|kind| kind.as_str()) {
+            Some("exit") => {
+                let code = value.get("code").and_then(|v| v.as_i64()).unwrap_or(1);
+                if code != 0 {
+                    return Err(ApiError::bad_request(format!("{id} exited {code}")));
+                }
+                return Ok(());
+            }
+            Some("error") => {
+                return Err(ApiError::bad_request(
+                    value["message"].as_str().unwrap_or("guest command failed"),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn write_guest_bytes(vsock: &Path, path: &str, bytes: &[u8]) -> Result<(), ApiError> {
+    let mut offset = 0usize;
+    loop {
+        let end = (offset + crate::MAX_CHUNK as usize).min(bytes.len());
+        let chunk = &bytes[offset..end];
+        let request = GuestRequest::WriteFile {
+            id: format!("vol-w-{offset}"),
+            path: path.to_string(),
+            size: chunk.len() as u64,
+            mode: 0o600,
+            offset: offset as u64,
+            sha256: crate::protocol::sha256_hex(chunk),
+        };
+        let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
+        let _ = guest.set_write_timeout(Some(Duration::from_secs(120)));
+        let _ = guest.set_read_timeout(Some(Duration::from_secs(120)));
+        guest
+            .write_all(chunk)
+            .map_err(|_| ApiError::agent_timeout())?;
+        guest.flush().map_err(|_| ApiError::agent_timeout())?;
+        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+        if value.get("type").and_then(|kind| kind.as_str()) == Some("error") {
+            return Err(ApiError::bad_request(
+                value["message"].as_str().unwrap_or("guest write failed"),
+            ));
+        }
+        offset = end;
+        if offset >= bytes.len() {
+            return Ok(());
+        }
+    }
+}
+
+fn read_guest_bytes(vsock: &Path, path: &str, cap: u64) -> Result<Vec<u8>, ApiError> {
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let request = GuestRequest::ReadFile {
+            id: format!("vol-r-{offset}"),
+            path: path.to_string(),
+            offset,
+            max: crate::MAX_CHUNK,
+        };
+        let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
+        let _ = guest.set_read_timeout(Some(Duration::from_secs(120)));
+        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+        if value.get("type").and_then(|kind| kind.as_str()) == Some("error") {
+            return Err(ApiError::bad_request(
+                value["message"].as_str().unwrap_or("guest read failed"),
+            ));
+        }
+        let size = value.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let sha = value
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut chunk = vec![0; size as usize];
+        if size > 0 {
+            guest
+                .read_exact(&mut chunk)
+                .map_err(|_| ApiError::agent_timeout())?;
+        }
+        if crate::protocol::sha256_hex(&chunk) != sha {
+            return Err(ApiError::checksum_mismatch());
+        }
+        if out.len() as u64 + size > cap {
+            return Err(ApiError::bad_request(format!(
+                "persistent directory is larger than {cap} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+        offset += size;
+        if value.get("eof").and_then(|v| v.as_bool()).unwrap_or(true) {
+            return Ok(out);
+        }
+    }
+}
+
+pub fn destroy(app: &App, id: &str) -> Result<Destroyed, ApiError> {
+    let sandbox = {
+        let map = app.sandboxes.lock().expect("sandboxes");
+        match map.get(id) {
+            Some(sandbox) => Sandbox {
+                meta: sandbox.meta.clone(),
+                busy: sandbox.busy,
+            },
+            None => {
+                return Ok(Destroyed {
+                    existed: false,
+                    persist_error: None,
+                });
+            }
+        }
+    };
+    let persist_error = save_persists(
+        &app.config.paths.state_dir,
+        &vsock_sock(&app.config.paths.state_dir, id),
+        &sandbox.meta.persists,
+    )
+    .err()
+    .map(|err| err.message);
+    let removed = app.sandboxes.lock().expect("sandboxes").remove(id);
+    if removed.is_none() {
+        return Ok(Destroyed {
+            existed: false,
+            persist_error,
+        });
+    }
     let slot = netns::slot(sandbox.meta.slot);
     let sandbox_dir = app.config.paths.state_dir.join("sandboxes").join(id);
     let jail_root = app
@@ -518,7 +853,10 @@ pub fn destroy(app: &App, id: &str) -> Result<bool, ApiError> {
     app.metrics.remove_rootfs(id);
     app.metrics
         .set_sandboxes(app.sandboxes.lock().expect("sandboxes").len() as u64);
-    Ok(true)
+    Ok(Destroyed {
+        existed: true,
+        persist_error,
+    })
 }
 
 fn teardown(
@@ -557,6 +895,41 @@ fn teardown(
     let _ = fs::remove_dir_all(jail_root.parent().unwrap_or(jail_root));
     let _ = fs::remove_dir_all(sandbox_dir);
     Ok(())
+}
+
+fn configure_guest_link(vsock: &Path) -> Result<(), ApiError> {
+    let request = GuestRequest::Exec {
+        id: "link-up".into(),
+        cmd: vec!["/bin/sh".into(), "-c".into(), netns::guest_link_script()],
+        cwd: "/".into(),
+        env: BTreeMap::new(),
+        timeout_s: 30,
+    };
+    let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
+    let _ = guest.set_read_timeout(Some(Duration::from_secs(30)));
+    loop {
+        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+        if line.is_empty() {
+            return Err(ApiError::agent_timeout());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+        match value.get("type").and_then(|kind| kind.as_str()) {
+            Some("exit") => {
+                let code = value.get("code").and_then(|v| v.as_i64()).unwrap_or(1);
+                if code != 0 {
+                    return Err(ApiError::bad_request(format!("guest link exited {code}")));
+                }
+                return Ok(());
+            }
+            Some("error") => {
+                return Err(ApiError::bad_request(
+                    value["message"].as_str().unwrap_or("guest link failed"),
+                ));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn guest_mkdir(vsock: &Path, dir: &str) -> Result<(), ApiError> {
@@ -793,6 +1166,8 @@ mod tests {
                 mem_mib: Some(128),
                 vcpu: None,
                 ttl_s: None,
+                name: None,
+                persists: Vec::new(),
             },
         )
         .unwrap_err();
@@ -809,6 +1184,8 @@ mod tests {
                 mem_mib: None,
                 vcpu: None,
                 ttl_s: None,
+                name: None,
+                persists: Vec::new(),
             },
         )
         .unwrap_err();
@@ -910,6 +1287,8 @@ mod tests {
             mem_mib: None,
             vcpu: None,
             ttl_s: None,
+            name: None,
+            persists: Vec::new(),
         };
         let image = resolve_image_launch(&state, &body).unwrap().unwrap();
         assert_eq!(image.name, "myapp");
@@ -930,6 +1309,8 @@ mod tests {
             mem_mib: None,
             vcpu: None,
             ttl_s: None,
+            name: None,
+            persists: Vec::new(),
         };
         assert_eq!(
             resolve_image_launch(&state, &both).unwrap_err().code,
@@ -942,6 +1323,8 @@ mod tests {
             mem_mib: None,
             vcpu: None,
             ttl_s: None,
+            name: None,
+            persists: Vec::new(),
         };
         assert_eq!(
             resolve_image_launch(&state, &missing).unwrap_err().code,

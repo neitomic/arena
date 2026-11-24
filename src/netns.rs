@@ -97,6 +97,19 @@ pub const HOST_NFT: &str = r#"table ip sandbox_host {
 }
 "#;
 
+/// Commands run in the guest after snapshot resume.
+///
+/// The restored virtio NIC stays administratively down, and systemd-networkd
+/// remains in "pending" with no network file matched, so `10-eth0.network`
+/// never applies. Set the address directly.
+pub fn guest_link_script() -> String {
+    format!(
+        "/bin/ip link set eth0 up && /bin/ip addr replace {} dev eth0 && /bin/ip route replace default via {}",
+        crate::build::GUEST_ADDRESS,
+        crate::build::GUEST_GATEWAY,
+    )
+}
+
 pub fn tap_add_args() -> Vec<String> {
     vec![
         "ip".into(),
@@ -273,5 +286,13 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["user", "11000"]));
         assert!(args.windows(2).any(|w| w == ["group", "11000"]));
         assert!(args.iter().any(|a| a == "vnet_hdr"));
+    }
+
+    #[test]
+    fn guest_link_script_sets_the_snapshot_address() {
+        let script = guest_link_script();
+        assert!(script.starts_with("/bin/ip link set eth0 up && "));
+        assert!(script.contains("/bin/ip addr replace 10.0.0.2/24 dev eth0"));
+        assert!(script.contains("/bin/ip route replace default via 10.0.0.1"));
     }
 }
