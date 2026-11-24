@@ -26,7 +26,7 @@ fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (json, args) = pull_json(&raw);
     let ui = Ui { json };
-    let (endpoint, args) = match parse_global(&args) {
+    let (endpoint, config_path, args) = match parse_global(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("arena: {err}");
@@ -48,7 +48,7 @@ fn main() {
         "destroy" => destroy(&endpoint, &ui, rest),
         "ps" | "list" => ps(&endpoint, &ui),
         "shell" => shell(&endpoint, &ui, rest),
-        "ctx" => ctx(&ui, rest),
+        "ctx" => ctx(&ui, config_path.as_deref(), rest),
         "registry" => registry(rest),
         "tls" => tls_cmd(rest),
         _ => {
@@ -78,7 +78,7 @@ fn pull_json(args: &[String]) -> (bool, Vec<String>) {
     (json, out)
 }
 
-fn parse_global(args: &[String]) -> Result<(Endpoint, Vec<String>), String> {
+fn parse_global(args: &[String]) -> Result<(Endpoint, Option<PathBuf>, Vec<String>), String> {
     let mut flags = ClientFlags::default();
     let mut config = None;
     let mut i = 0;
@@ -110,8 +110,15 @@ fn parse_global(args: &[String]) -> Result<(Endpoint, Vec<String>), String> {
         }
         flags.host = Some(destination);
     }
-    if rest.first().map(String::as_str) == Some("ctx") {
-        return Ok((Endpoint::Unix(PathBuf::from("/run/arena/api.sock")), rest));
+    if matches!(
+        rest.first().map(String::as_str),
+        Some("ctx" | "tls" | "registry")
+    ) {
+        return Ok((
+            Endpoint::Unix(PathBuf::from("/run/arena/api.sock")),
+            config,
+            rest,
+        ));
     }
     let loaded = match config::locate_client_config(config.as_deref())? {
         Some(path) => ClientConfig::load(&path)?,
@@ -124,7 +131,7 @@ fn parse_global(args: &[String]) -> Result<(Endpoint, Vec<String>), String> {
             flags.host = Some(name);
         }
     }
-    Ok((loaded.endpoint(&flags)?, rest))
+    Ok((loaded.endpoint(&flags)?, config, rest))
 }
 
 const COMMANDS: &[&str] = &[
@@ -154,7 +161,7 @@ NAME is a sandbox name, the long id, or a unique prefix of either.
 Output is text. --json prints the API JSON instead.
 arena ctx NAME sets the default host, like kubectx. arena ctx - switches back.
 shell is a terminal, so clear, top, and htop can use it. Ctrl-C goes to the guest.
---persist NAME:DIR keeps that directory on the host. Destroy copies it out, and the next create with the same NAME copies it back. Repeat the flag for another directory.
+--persist NAME:DIR attaches a persistent ext4 volume image at DIR. Repeat the flag for another directory.
 With no HOST, arena uses that default, or the only host in ~/.arena/config.
   --config FILE   --host NAME|HOST:PORT   --sock PATH
   --tls-ca CA --tls-cert CERT --tls-key KEY [--tls-name NAME]
@@ -256,7 +263,13 @@ fn image_build(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         }
     };
     let body = arena::image::encode_request(&reference, &parent, &archive);
-    let resp = exchange(endpoint, "POST", "/v1/images", &[], &body);
+    let resp = match exchange(endpoint, "POST", "/v1/images", &[], &body) {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 1;
+        }
+    };
     if !ok_status(resp.status) {
         show_failure(ui, &resp.body);
         return 1;
@@ -304,22 +317,25 @@ fn create(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         }
     }
     if let Some(mem) = flag(args, "--mem") {
-        body.insert(
-            "mem_mib".into(),
-            serde_json::json!(mem.parse::<u32>().unwrap_or(0)),
-        );
+        let Ok(val) = mem.parse::<u32>() else {
+            eprintln!("arena: bad --mem {mem:?}");
+            return 2;
+        };
+        body.insert("mem_mib".into(), serde_json::json!(val));
     }
     if let Some(vcpu) = flag(args, "--vcpu") {
-        body.insert(
-            "vcpu".into(),
-            serde_json::json!(vcpu.parse::<u32>().unwrap_or(0)),
-        );
+        let Ok(val) = vcpu.parse::<u32>() else {
+            eprintln!("arena: bad --vcpu {vcpu:?}");
+            return 2;
+        };
+        body.insert("vcpu".into(), serde_json::json!(val));
     }
     if let Some(ttl) = flag(args, "--ttl") {
-        body.insert(
-            "ttl_s".into(),
-            serde_json::json!(ttl.parse::<u64>().unwrap_or(0)),
-        );
+        let Ok(val) = ttl.parse::<u64>() else {
+            eprintln!("arena: bad --ttl {ttl:?}");
+            return 2;
+        };
+        body.insert("ttl_s".into(), serde_json::json!(val));
     }
     if let Some(name) = flag(args, "--name") {
         if let Err(err) = present::validate_name(&name) {
@@ -345,7 +361,13 @@ fn create(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         );
     }
     let bytes = serde_json::Value::Object(body).to_string();
-    let resp = exchange(endpoint, "POST", "/v1/sandboxes", &[], bytes.as_bytes());
+    let resp = match exchange(endpoint, "POST", "/v1/sandboxes", &[], bytes.as_bytes()) {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 1;
+        }
+    };
     if !ok_status(resp.status) {
         show_failure(ui, &resp.body);
         return 1;
@@ -393,34 +415,55 @@ fn exec(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         return 2;
     }
     let cwd = flag(flags, "--cwd").unwrap_or_else(|| "/work".into());
-    let timeout = flag(flags, "--timeout")
-        .and_then(|raw| raw.parse().ok())
-        .unwrap_or(60u64);
+    let timeout = match flag(flags, "--timeout") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(val) => val,
+            Err(_) => {
+                eprintln!("arena: bad --timeout {raw:?}");
+                return 2;
+            }
+        },
+        None => 60u64,
+    };
     let body = serde_json::json!({
         "cmd": cmd,
         "cwd": cwd,
         "timeout_s": timeout,
     })
     .to_string();
-    let resp = exchange(
+    let mut reader = match send_request(
         endpoint,
         "POST",
         &format!("/v1/sandboxes/{id}/exec"),
         &[],
         body.as_bytes(),
-    );
-    if !ok_status(resp.status) {
-        show_failure(ui, &resp.body);
+    ) {
+        Ok(reader) => reader,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 1;
+        }
+    };
+    let head = match http_codec::read_response_head(&mut reader) {
+        Ok(head) => head,
+        Err(err) => {
+            eprintln!("arena: response: {err}");
+            return 1;
+        }
+    };
+    if !ok_status(head.status) {
+        let body = read_rest_body(&mut reader, &head).unwrap_or_default();
+        show_failure(ui, &body);
         return 1;
     }
-    let text = String::from_utf8_lossy(&resp.body);
-    if ui.json {
-        println!("{text}");
-    }
     let mut code = 0;
-    for line in text.lines() {
+    let mut pending = String::new();
+    let mut handle_line = |line: &str| {
+        if ui.json {
+            println!("{line}");
+        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+            return;
         };
         if value["error"]["code"] == "disk_quota" {
             code = 1;
@@ -436,18 +479,70 @@ fn exec(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
                 let stream = value["stream"].as_str().unwrap_or("stdout");
                 if stream == "stderr" {
                     eprint!("{data}");
+                    let _ = io::stderr().flush();
                 } else {
                     print!("{data}");
+                    let _ = io::stdout().flush();
                 }
             }
         }
         if let Some(exit_code) = value.get("exit_code").and_then(|v| v.as_i64()) {
             code = exit_code as i32;
         }
+    };
+    if head.is_chunked() {
+        loop {
+            match http_codec::read_next_chunk(&mut reader) {
+                Ok(Some(chunk)) => {
+                    pending.push_str(&String::from_utf8_lossy(&chunk));
+                    while let Some(pos) = pending.find('\n') {
+                        let line = pending[..pos].trim_end_matches('\r').to_string();
+                        pending.drain(..=pos);
+                        if !line.is_empty() {
+                            handle_line(&line);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    eprintln!("arena: response: {err}");
+                    return 1;
+                }
+            }
+        }
+        let rest = pending.trim();
+        if !rest.is_empty() {
+            handle_line(rest);
+        }
+    } else {
+        let body = match read_rest_body(&mut reader, &head) {
+            Ok(body) => body,
+            Err(err) => {
+                eprintln!("arena: response: {err}");
+                return 1;
+            }
+        };
+        for line in String::from_utf8_lossy(&body).lines() {
+            handle_line(line);
+        }
     }
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     code
+}
+
+fn read_full_chunk(file: &mut fs::File, cap: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut tmp = vec![0u8; 64 * 1024];
+    while buf.len() < cap {
+        let want = (cap - buf.len()).min(tmp.len());
+        let n = file.read(&mut tmp[..want])?;
+        if n == 0 {
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok((buf, false))
 }
 
 fn write_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
@@ -473,38 +568,47 @@ fn write_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     };
     let mut offset = 0u64;
     loop {
-        let mut buf = vec![0; MAX_CHUNK as usize];
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
+        let (buf, eof) = match read_full_chunk(&mut file, MAX_CHUNK as usize) {
+            Ok(res) => res,
             Err(err) => {
                 eprintln!("arena: {err}");
                 return 1;
             }
         };
-        buf.truncate(n);
+        if buf.is_empty() && offset > 0 {
+            break;
+        }
         let sha = protocol::sha256_hex(&buf);
         let target = format!(
             "/v1/sandboxes/{id}/files?path={}",
-            percent_encode(guest_path)
+            http_codec::percent_encode(guest_path)
         );
         let headers = [
             ("X-File-Sha256".to_string(), sha),
             ("X-File-Mode".to_string(), "0644".into()),
             ("X-File-Offset".to_string(), offset.to_string()),
         ];
-        let resp = exchange(endpoint, "PUT", &target, &headers, &buf);
+        let resp = match exchange(endpoint, "PUT", &target, &headers, &buf) {
+            Ok(resp) => resp,
+            Err(err) => {
+                eprintln!("arena: {err}");
+                return 1;
+            }
+        };
         if !ok_status(resp.status) {
             show_failure(ui, &resp.body);
             return 1;
         }
-        offset += n as u64;
-        if (n as u64) < MAX_CHUNK {
+        offset += buf.len() as u64;
+        if eof {
             break;
         }
     }
     if ui.json {
-        println!("{{\"path\":\"{guest_path}\",\"wrote\":{offset}}}");
+        println!(
+            "{}",
+            serde_json::json!({"path": guest_path, "wrote": offset})
+        );
     } else {
         println!("wrote {offset} bytes to {guest_path}");
     }
@@ -528,9 +632,15 @@ fn read_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     loop {
         let target = format!(
             "/v1/sandboxes/{id}/files?path={}&offset={offset}",
-            percent_encode(guest_path)
+            http_codec::percent_encode(guest_path)
         );
-        let resp = exchange(endpoint, "GET", &target, &[], b"");
+        let resp = match exchange(endpoint, "GET", &target, &[], b"") {
+            Ok(resp) => resp,
+            Err(err) => {
+                eprintln!("arena: {err}");
+                return 1;
+            }
+        };
         if !ok_status(resp.status) {
             show_failure(ui, &resp.body);
             return 1;
@@ -564,13 +674,19 @@ fn forward(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         return 2;
     };
     let body = serde_json::json!({"guest_port": port}).to_string();
-    let resp = exchange(
+    let resp = match exchange(
         endpoint,
         "POST",
         &format!("/v1/sandboxes/{id}/forward"),
         &[],
         body.as_bytes(),
-    );
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 1;
+        }
+    };
     if !ok_status(resp.status) {
         show_failure(ui, &resp.body);
         return 1;
@@ -594,13 +710,19 @@ fn destroy(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     let Ok(row) = resolve_row(endpoint, ui, token) else {
         return 1;
     };
-    let resp = exchange(
+    let resp = match exchange(
         endpoint,
         "DELETE",
         &format!("/v1/sandboxes/{}", row.sandbox_id),
         &[],
         b"",
-    );
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 1;
+        }
+    };
     if !ok_status(resp.status) {
         show_failure(ui, &resp.body);
         return 1;
@@ -712,10 +834,10 @@ fn shell_session(
                 let _ = send_bytes(endpoint, ui, id, b"exit\n");
                 return 0;
             }
-            StdinRead::Bytes(bytes) if !bytes.is_empty() => {
-                if send_bytes(endpoint, ui, id, &bytes) != 0 {
-                    return 1;
-                }
+            StdinRead::Bytes(bytes)
+                if !bytes.is_empty() && send_bytes(endpoint, ui, id, &bytes) != 0 =>
+            {
+                return 1;
             }
             _ => {}
         }
@@ -752,10 +874,10 @@ fn shell_session(
                 let _ = send_bytes(endpoint, ui, id, b"exit\n");
                 return 0;
             }
-            StdinRead::Bytes(bytes) if !bytes.is_empty() => {
-                if send_bytes(endpoint, ui, id, &bytes) != 0 {
-                    return 1;
-                }
+            StdinRead::Bytes(bytes)
+                if !bytes.is_empty() && send_bytes(endpoint, ui, id, &bytes) != 0 =>
+            {
+                return 1;
             }
             _ => {}
         }
@@ -916,13 +1038,19 @@ fn guest_capture(
         "timeout_s": timeout_s,
     })
     .to_string();
-    let resp = exchange(
+    let resp = match exchange(
         endpoint,
         "POST",
         &format!("/v1/sandboxes/{id}/exec"),
         &[],
         body.as_bytes(),
-    );
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return Err(1);
+        }
+    };
     if !ok_status(resp.status) {
         show_failure(ui, &resp.body);
         return Err(1);
@@ -958,8 +1086,8 @@ fn guest_capture(
     Ok((code, stdout))
 }
 
-fn ctx(ui: &Ui, args: &[String]) -> i32 {
-    let path = match config::locate_client_config(None) {
+fn ctx(ui: &Ui, explicit_config: Option<&Path>, args: &[String]) -> i32 {
+    let path = match config::locate_client_config(explicit_config) {
         Ok(Some(path)) => path,
         Ok(None) => {
             eprintln!("arena: no config file; expected ~/.arena/config");
@@ -1040,7 +1168,7 @@ fn ctx(ui: &Ui, args: &[String]) -> i32 {
     if !ui.json {
         println!("{name}");
     } else {
-        println!("{{\"name\":\"{name}\",\"current\":true}}");
+        println!("{}", serde_json::json!({"name": name, "current": true}));
     }
     0
 }
@@ -1050,7 +1178,7 @@ fn registry(args: &[String]) -> i32 {
     {
         let _ = args;
         eprintln!("arena: registry allow edits the host allowlist; run it on the host");
-        return 1;
+        1
     }
     #[cfg(target_os = "linux")]
     {
@@ -1095,7 +1223,13 @@ fn show_failure(ui: &Ui, body: &[u8]) {
 }
 
 fn fetch_list(endpoint: &Endpoint, ui: &Ui) -> Result<(String, Vec<Row>), i32> {
-    let resp = exchange(endpoint, "GET", "/v1/sandboxes", &[], b"");
+    let resp = match exchange(endpoint, "GET", "/v1/sandboxes", &[], b"") {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return Err(1);
+        }
+    };
     if !ok_status(resp.status) {
         show_failure(ui, &resp.body);
         return Err(1);
@@ -1127,7 +1261,7 @@ fn resolve_id(endpoint: &Endpoint, ui: &Ui, token: &str) -> Result<String, i32> 
 
 enum Conn {
     Unix(UnixStream),
-    Tls(tls::ClientStream),
+    Tls(Box<tls::ClientStream>),
 }
 
 impl Read for Conn {
@@ -1164,8 +1298,72 @@ fn connect(endpoint: &Endpoint) -> io::Result<Conn> {
             ca,
             cert,
             key,
-        } => Ok(Conn::Tls(tls::connect_client(addr, name, ca, cert, key)?)),
+        } => Ok(Conn::Tls(Box::new(tls::connect_client(
+            addr, name, ca, cert, key,
+        )?))),
     }
+}
+
+fn send_request(
+    endpoint: &Endpoint,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<BufReader<Conn>, String> {
+    let mut stream =
+        connect(endpoint).map_err(|err| format!("{}: {err}", endpoint_label(endpoint)))?;
+    write!(stream, "{method} {target} HTTP/1.1\r\nHost: arenad\r\n")
+        .map_err(|err| format!("request: {err}"))?;
+    for (key, value) in headers {
+        write!(stream, "{key}: {value}\r\n").map_err(|err| format!("request: {err}"))?;
+    }
+    write!(
+        stream,
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .map_err(|err| format!("request: {err}"))?;
+    stream
+        .write_all(body)
+        .map_err(|err| format!("request: {err}"))?;
+    stream.flush().map_err(|err| format!("request: {err}"))?;
+    Ok(BufReader::new(stream))
+}
+
+fn read_rest_body(
+    reader: &mut BufReader<Conn>,
+    head: &http_codec::ResponseHead,
+) -> io::Result<Vec<u8>> {
+    if head.status == 204 || head.status == 304 {
+        return Ok(Vec::new());
+    }
+    if head.is_chunked() {
+        let mut out = Vec::new();
+        while let Some(chunk) = http_codec::read_next_chunk(reader)? {
+            out.extend_from_slice(&chunk);
+        }
+        return Ok(out);
+    }
+    if let Some(len) = head
+        .header("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        let mut body = Vec::new();
+        if len > 0 {
+            let n = reader.take(len as u64).read_to_end(&mut body)?;
+            if n != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated response body",
+                ));
+            }
+        }
+        return Ok(body);
+    }
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body)?;
+    Ok(body)
 }
 
 fn exchange(
@@ -1174,32 +1372,9 @@ fn exchange(
     target: &str,
     headers: &[(String, String)],
     body: &[u8],
-) -> Incoming {
-    let mut stream = match connect(endpoint) {
-        Ok(stream) => stream,
-        Err(err) => {
-            eprintln!("arena: {}: {err}", endpoint_label(endpoint));
-            exit(1);
-        }
-    };
-    let _ = write!(stream, "{method} {target} HTTP/1.1\r\nHost: arenad\r\n");
-    for (key, value) in headers {
-        let _ = write!(stream, "{key}: {value}\r\n");
-    }
-    let _ = write!(
-        stream,
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
-    match http_codec::read_response(&mut BufReader::new(stream)) {
-        Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("arena: response: {err}");
-            exit(1);
-        }
-    }
+) -> Result<Incoming, String> {
+    let mut reader = send_request(endpoint, method, target, headers, body)?;
+    http_codec::read_response(&mut reader).map_err(|err| format!("response: {err}"))
 }
 
 fn endpoint_label(endpoint: &Endpoint) -> String {
@@ -1244,17 +1419,4 @@ fn split_command(args: &[String]) -> (&[String], Vec<String>) {
         flags_end = flags_end.min(args.len());
         (&args[..flags_end], args[flags_end..].to_vec())
     }
-}
-
-fn percent_encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }

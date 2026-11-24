@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::{Component, Path};
+use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,7 @@ use crate::forward;
 use crate::http_codec::{self, Chunked, Request, Response};
 use crate::protocol::{self, GuestRequest};
 use crate::quota::QuotaState;
-use crate::runtime::{self, App, Meta, Sandbox};
+use crate::runtime::{self, App, Meta, Sandbox, SandboxState};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
@@ -154,8 +156,12 @@ fn dispatch(app: &Arc<App>, req: &Request, stream: &mut impl Write) -> Result<()
 
 fn list(app: &App, stream: &mut impl Write) -> Result<(), ApiError> {
     let body = {
-        let map = app.sandboxes.lock().expect("sandboxes");
-        let rows: Vec<&Meta> = map.values().map(|sandbox| &sandbox.meta).collect();
+        let map = runtime::lock_sandboxes(app);
+        let rows: Vec<&Meta> = map
+            .values()
+            .filter(|sandbox| sandbox.state == SandboxState::Running)
+            .map(|sandbox| &sandbox.meta)
+            .collect();
         serde_json::to_string(&rows).expect("sandbox list")
     };
     Response::json(200, body)
@@ -229,19 +235,20 @@ fn exec(app: &Arc<App>, id: &str, req: &Request, stream: &mut impl Write) -> Res
         env: body.env,
         timeout_s,
     };
-    let mut guest = runtime::guest_call(
+    let guest = runtime::guest_call(
         &runtime::vsock_sock(&app.config.paths.state_dir, id),
         &request,
     )
     .map_err(|_| ApiError::agent_timeout())?;
     let _ = guest.set_read_timeout(Some(Duration::from_secs(timeout_s.saturating_add(5))));
+    let mut reader = BufReader::new(guest);
     let started = Instant::now();
     let mut chunked = Chunked::start(&mut *stream, "application/x-ndjson")
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
     loop {
-        let line = match read_line(&mut guest) {
-            Ok(line) => line,
-            Err(_) => {
+        let line = match runtime::read_line_limited(&mut reader, runtime::MAX_AGENT_LINE) {
+            Ok(line) if !line.is_empty() => line,
+            _ => {
                 let exit = protocol::http_exit_line(124, started.elapsed().as_millis() as u64);
                 let _ = chunked.write_chunk(format!("{exit}\n").as_bytes());
                 let _ = chunked.finish();
@@ -262,12 +269,12 @@ fn exec(app: &Arc<App>, id: &str, req: &Request, stream: &mut impl Write) -> Res
                 if quota_now(app, id) == QuotaState::Exceeded {
                     let _ = chunked
                         .write_chunk(format!("{}\n", protocol::disk_quota_line()).as_bytes());
-                    let _ = chunked.finish();
                     log_meta(
                         &meta,
                         json!({"error.code": "disk_quota", "duration_ms": started.elapsed().as_millis() as u64}),
                     );
                     let _ = runtime::destroy(app, id);
+                    let _ = chunked.finish();
                     return Ok(());
                 }
                 let duration_ms = started.elapsed().as_millis() as u64;
@@ -342,7 +349,9 @@ fn put_file(app: &App, id: &str, req: &Request, stream: &mut impl Write) -> Resu
         .write_all(&req.body)
         .map_err(|_| ApiError::agent_timeout())?;
     guest.flush().map_err(|_| ApiError::agent_timeout())?;
-    let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+    let mut reader = BufReader::new(guest);
+    let line = runtime::read_line_limited(&mut reader, runtime::MAX_AGENT_LINE)
+        .map_err(|_| ApiError::agent_timeout())?;
     let value: Value =
         serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
     if value.get("type").and_then(|t| t.as_str()) == Some("error") {
@@ -368,7 +377,13 @@ fn get_file(app: &App, id: &str, req: &Request, stream: &mut impl Write) -> Resu
         .query_value("path")
         .ok_or_else(|| ApiError::bad_request("missing path"))?
         .to_string();
-    if path.is_empty() || !path.starts_with('/') || path.contains('\0') || path.contains("..") {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.contains('\0')
+        || Path::new(&path)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(ApiError::bad_request("bad path"));
     }
     let offset = req
@@ -391,13 +406,15 @@ fn get_file(app: &App, id: &str, req: &Request, stream: &mut impl Write) -> Resu
         offset,
         max,
     };
-    let mut guest = runtime::guest_call(
+    let guest = runtime::guest_call(
         &runtime::vsock_sock(&app.config.paths.state_dir, id),
         &request,
     )
     .map_err(|_| ApiError::agent_timeout())?;
     let _ = guest.set_read_timeout(Some(Duration::from_secs(60)));
-    let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+    let mut reader = BufReader::new(guest);
+    let line = runtime::read_line_limited(&mut reader, runtime::MAX_AGENT_LINE)
+        .map_err(|_| ApiError::agent_timeout())?;
     let value: Value =
         serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
     if value.get("type").and_then(|t| t.as_str()) == Some("error") {
@@ -411,7 +428,7 @@ fn get_file(app: &App, id: &str, req: &Request, stream: &mut impl Write) -> Resu
     }
     let mut body = vec![0; size as usize];
     if size > 0 {
-        guest
+        reader
             .read_exact(&mut body)
             .map_err(|_| ApiError::agent_timeout())?;
     }
@@ -459,8 +476,8 @@ fn forward_port(
     if body.guest_port == 0 {
         return Err(ApiError::bad_request("guest_port is 0"));
     }
-    let host_port = forward::publish(id, body.guest_port).map_err(map_forward_err)?;
-    record_forward(app, id, body.guest_port, host_port);
+    let (host_port, child) = forward::publish(id, body.guest_port).map_err(map_forward_err)?;
+    record_forward(app, id, body.guest_port, host_port, child)?;
     log_meta(
         &meta,
         json!({"guest_port": body.guest_port, "host_port": host_port}),
@@ -497,15 +514,25 @@ fn map_forward_err(err: io::Error) -> ApiError {
     }
 }
 
-fn record_forward(app: &App, id: &str, guest_port: u16, host_port: u16) {
-    let mut map = app.sandboxes.lock().expect("sandboxes");
-    let Some(sandbox) = map.get_mut(id) else {
-        return;
+fn record_forward(
+    app: &App,
+    id: &str,
+    guest_port: u16,
+    host_port: u16,
+    mut child: Child,
+) -> Result<(), ApiError> {
+    let mut map = runtime::lock_sandboxes(app);
+    let Some(sandbox) = map.get_mut(id).filter(|s| s.state == SandboxState::Running) else {
+        drop(map);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ApiError::unknown_sandbox());
     };
     sandbox.meta.forwards.push(runtime::ForwardMeta {
         guest_port,
         host_port,
     });
+    sandbox.forward_children.push(child);
     let meta = sandbox.meta.clone();
     drop(map);
     let path = app
@@ -518,13 +545,17 @@ fn record_forward(app: &App, id: &str, guest_port: u16, host_port: u16) {
     if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
         let _ = fs::write(path, bytes);
     }
+    Ok(())
 }
 
 fn require_live(app: &App, id: &str) -> Result<Meta, ApiError> {
     let decision = {
-        let map = app.sandboxes.lock().expect("sandboxes");
+        let map = runtime::lock_sandboxes(app);
         match map.get(id) {
             None => Err(ApiError::unknown_sandbox()),
+            Some(sandbox) if sandbox.state != SandboxState::Running => {
+                Err(ApiError::unknown_sandbox())
+            }
             Some(sandbox) if runtime::expired(&sandbox.meta.expires_at) => {
                 Err(ApiError::ttl_expired())
             }
@@ -538,8 +569,8 @@ fn require_live(app: &App, id: &str) -> Result<Meta, ApiError> {
 }
 
 fn try_busy(app: &App, id: &str) -> Result<(), ApiError> {
-    let mut map = app.sandboxes.lock().expect("sandboxes");
-    let Some(sandbox) = map.get_mut(id) else {
+    let mut map = runtime::lock_sandboxes(app);
+    let Some(sandbox) = map.get_mut(id).filter(|s| s.state == SandboxState::Running) else {
         return Err(ApiError::unknown_sandbox());
     };
     if sandbox.busy {
@@ -550,7 +581,7 @@ fn try_busy(app: &App, id: &str) -> Result<(), ApiError> {
 }
 
 fn clear_busy(app: &App, id: &str) {
-    if let Some(sandbox) = app.sandboxes.lock().expect("sandboxes").get_mut(id) {
+    if let Some(sandbox) = runtime::lock_sandboxes(app).get_mut(id) {
         sandbox.busy = false;
     }
 }
@@ -581,19 +612,6 @@ fn parse_mode(text: &str) -> Result<u32, ApiError> {
     Ok(mode & 0o777)
 }
 
-fn read_line(reader: &mut impl Read) -> io::Result<String> {
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        let n = reader.read(&mut byte)?;
-        if n == 0 || byte[0] == b'\n' {
-            break;
-        }
-        buf.push(byte[0]);
-    }
-    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
 fn write_error(stream: &mut impl Write, err: &ApiError) -> io::Result<()> {
     Response::json(err.status, err.body()).write_to(stream)
 }
@@ -613,10 +631,16 @@ fn log_meta(meta: &Meta, extra: Value) {
 }
 
 pub fn insert_sandbox(app: &App, meta: Meta) {
-    app.sandboxes
-        .lock()
-        .expect("sandboxes")
-        .insert(meta.sandbox_id.clone(), Sandbox { meta, busy: false });
+    runtime::lock_sandboxes(app).insert(
+        meta.sandbox_id.clone(),
+        Sandbox {
+            meta,
+            state: SandboxState::Running,
+            busy: false,
+            child: None,
+            forward_children: Vec::new(),
+        },
+    );
 }
 
 #[cfg(test)]

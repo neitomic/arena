@@ -13,7 +13,8 @@ pub const DEFAULT_TAG: &str = "main";
 const ARCHIVE_MAGIC: &str = "arena-context-v1";
 const REQUEST_MAGIC: &str = "ARENAIMG1";
 const MAX_FILE: u64 = 32 * 1024 * 1024;
-const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
+const MAX_ARCHIVE: u64 = 64 * 1024 * 1024 - 1024;
+const MAX_FILES: usize = 10_000;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -130,7 +131,10 @@ pub fn unpack(archive: &[u8]) -> Result<Vec<ContextFile>, ApiError> {
     let count: usize = next_line(archive, &mut cursor)?
         .parse()
         .map_err(|_| ApiError::bad_request("context count is not a number"))?;
-    let mut files = Vec::with_capacity(count);
+    if count > MAX_FILES {
+        return Err(ApiError::bad_request("context has too many files"));
+    }
+    let mut files = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let path = next_line(archive, &mut cursor)?.to_string();
         check_rel_path(&path)?;
@@ -148,11 +152,14 @@ pub fn unpack(archive: &[u8]) -> Result<Vec<ContextFile>, ApiError> {
             .next()
             .ok_or_else(|| ApiError::bad_request("context sha is missing"))?
             .to_string();
-        if cursor + size > archive.len() {
+        let end = cursor
+            .checked_add(size)
+            .ok_or_else(|| ApiError::bad_request("context size overflow"))?;
+        if end > archive.len() {
             return Err(ApiError::bad_request("context body is truncated"));
         }
-        let bytes = archive[cursor..cursor + size].to_vec();
-        cursor += size;
+        let bytes = archive[cursor..end].to_vec();
+        cursor = end;
         if sha256(&bytes) != sha {
             return Err(ApiError::checksum_mismatch());
         }
@@ -205,9 +212,9 @@ fn parse_parent(pinned: &str) -> Result<(String, Version), ApiError> {
     let (name, version) = pinned
         .rsplit_once('@')
         .ok_or_else(|| ApiError::bad_request("parent must be name@version (missing @version)"))?;
-    if name.is_empty() {
+    if !valid_component(name) {
         return Err(ApiError::bad_request(
-            "parent must be name@version (empty name)",
+            "parent name must be a single path component",
         ));
     }
     let version = Version::parse(version)
@@ -466,7 +473,12 @@ fn pack_files(files: &[ContextFile]) -> Result<Vec<u8>, ApiError> {
 }
 
 fn check_rel_path(path: &str) -> Result<(), ApiError> {
-    if path.is_empty() || path.starts_with('/') || path.contains('\0') {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\0')
+        || path.contains('\n')
+        || path.contains('\r')
+    {
         return Err(ApiError::bad_request(format!("bad context path {path}")));
     }
     for component in Path::new(path).components() {
@@ -592,5 +604,14 @@ mod tests {
         let main = parse_ref("myapp").unwrap();
         assert!(resolve(&catalog, &main).is_err());
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn unpack_rejects_huge_count_overflow_traversal_and_newlines() {
+        assert!(unpack(b"arena-context-v1\n99999999999999\n").is_err());
+        let overflow = format!("arena-context-v1\n1\na.txt\n644 {} deadbeef\n", usize::MAX);
+        assert!(unpack(overflow.as_bytes()).is_err());
+        assert!(parse_parent("../../etc@1.0.0").is_err());
+        assert!(check_rel_path("a\nb").is_err());
     }
 }

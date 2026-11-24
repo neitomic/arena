@@ -9,7 +9,7 @@ Type=simple
 ExecStart=/usr/local/bin/arenad --config /etc/arena/arena.toml
 Delegate=yes
 Restart=on-failure
-TimeoutStopSec=30
+TimeoutStopSec=60
 LimitNOFILE=1048576
 RuntimeDirectory=arena
 # /var/lib/arena is the XFS or btrfs volume. Do not let StateDirectory

@@ -1,11 +1,11 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -18,10 +18,29 @@ use crate::error::ApiError;
 use crate::metrics;
 use crate::quota::QuotaState;
 use crate::reclaim;
-use crate::runtime::{self, App};
+use crate::runtime::{self, App, SandboxState};
 use crate::tls::{self, PreparedTcp};
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
+const MAX_CONNS: usize = 128;
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_conn(active: &Arc<AtomicUsize>) -> Option<ConnGuard> {
+    let prev = active.fetch_add(1, Ordering::SeqCst);
+    if prev >= MAX_CONNS {
+        active.fetch_sub(1, Ordering::SeqCst);
+        None
+    } else {
+        Some(ConnGuard(Arc::clone(active)))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -160,16 +179,25 @@ pub fn run(config: Config, degraded: bool) -> Result<(), ApiError> {
     let reaper = thread::spawn(move || background_loops(reap_app));
     let metrics_app = Arc::clone(&app);
     let metrics = thread::spawn(move || metrics_loop(metrics_app));
-    if let Some((listener, prepared)) = tcp {
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let tls_thread = tcp.map(|(listener, prepared)| {
         let app = Arc::clone(&app);
-        thread::spawn(move || accept_tls(app, listener, prepared));
-    }
+        let active = Arc::clone(&active_conns);
+        thread::spawn(move || accept_tls(app, listener, prepared, active))
+    });
     eprintln!("arenad listening on {}", config.paths.api_sock.display());
     while !STOP.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                let Some(guard) = try_acquire_conn(&active_conns) else {
+                    drop(stream);
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                 let app = Arc::clone(&app);
                 thread::spawn(move || {
+                    let _guard = guard;
                     let _ = api::serve_one(&app, stream);
                 });
             }
@@ -180,21 +208,55 @@ pub fn run(config: Config, degraded: bool) -> Result<(), ApiError> {
         }
     }
     STOP.store(true, Ordering::SeqCst);
+    if let Some(handle) = tls_thread {
+        let _ = handle.join();
+    }
     let _ = reaper.join();
     let _ = metrics.join();
+    drain_sandboxes(&app);
     reclaim::reclaim(&config, false)
         .map_err(|err| ApiError::bad_request(format!("reclaim: {err}")))?;
     Ok(())
 }
 
-fn accept_tls(app: Arc<App>, listener: TcpListener, prepared: PreparedTcp) {
+fn drain_sandboxes(app: &App) {
+    let ids: Vec<String> = runtime::lock_sandboxes(app)
+        .iter()
+        .filter(|(_, sb)| sb.state == SandboxState::Running)
+        .map(|(id, _)| id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    thread::scope(|scope| {
+        for id in &ids {
+            scope.spawn(move || {
+                let _ = runtime::destroy(app, id);
+            });
+        }
+    });
+}
+
+fn accept_tls(
+    app: Arc<App>,
+    listener: TcpListener,
+    prepared: PreparedTcp,
+    active_conns: Arc<AtomicUsize>,
+) {
     let _ = listener.set_nonblocking(true);
     while !STOP.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((tcp, peer)) => {
+                let Some(guard) = try_acquire_conn(&active_conns) else {
+                    drop(tcp);
+                    continue;
+                };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
                 let app = Arc::clone(&app);
                 let prepared = prepared.clone();
                 thread::spawn(move || {
+                    let _guard = guard;
                     if let Err(err) = serve_tls_conn(&app, tcp, &prepared) {
                         eprintln!("arenad tls {peer}: {err}");
                     }
@@ -267,12 +329,11 @@ fn background_loops(app: Arc<App>) {
 }
 
 pub fn reap_expired(app: &App) {
-    let ids: Vec<String> = app
-        .sandboxes
-        .lock()
-        .expect("sandboxes")
+    let ids: Vec<String> = runtime::lock_sandboxes(app)
         .iter()
-        .filter(|(_, sandbox)| runtime::expired(&sandbox.meta.expires_at))
+        .filter(|(_, sandbox)| {
+            sandbox.state == SandboxState::Running && runtime::expired(&sandbox.meta.expires_at)
+        })
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
@@ -281,12 +342,10 @@ pub fn reap_expired(app: &App) {
 }
 
 pub fn enforce_quotas(app: &App) {
-    let ids: Vec<String> = app
-        .sandboxes
-        .lock()
-        .expect("sandboxes")
-        .keys()
-        .cloned()
+    let ids: Vec<String> = runtime::lock_sandboxes(app)
+        .iter()
+        .filter(|(_, sandbox)| sandbox.state == SandboxState::Running)
+        .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
         if runtime::rootfs_quota(app, &id) == QuotaState::Exceeded {
@@ -307,6 +366,10 @@ fn metrics_loop(app: Arc<App>) {
     while !STOP.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut sock, _)) => {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf);
                 let counters =
                     std::fs::read_to_string("/run/arena/registry.counters").unwrap_or_default();
                 let (allow, deny) = metrics::read_registry_counters(&counters);

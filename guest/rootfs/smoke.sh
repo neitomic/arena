@@ -19,10 +19,6 @@ CMD ["httpd", "-f", "-p", "80", "-h", "/"]
 EOF
 printf 'services:\n  web:\n    build: .\n' > "$tmp/compose.yaml"
 ( cd "$tmp" && docker compose build )
-docker run --rm -d --name sandbox-smoke -p 8080:80 busybox:1.36 \
-  httpd -f -p 80 -h / || true
-# The one-byte banner check uses a pre-pulled image when compose build
-# already pulled busybox. Fall back to a direct run of the compose image.
 id=$(docker run -d --rm -p 8080:80 busybox:1.36 sh -c 'echo -n x > /banner; httpd -f -p 80 -h /')
 trap 'docker rm -f "$id" >/dev/null 2>&1 || true' EXIT
 i=0

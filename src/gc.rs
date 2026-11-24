@@ -120,12 +120,16 @@ pub fn dir_bytes(path: &Path) -> u64 {
 }
 
 pub fn collect_repos(repositories: &Path) -> Vec<RepoEntry> {
+    let blobs = repositories
+        .parent()
+        .map(|v2| v2.join("blobs"))
+        .unwrap_or_else(|| repositories.join("blobs"));
     let mut out = Vec::new();
-    find_repos(repositories, &mut out);
+    find_repos(repositories, &blobs, &mut out);
     out
 }
 
-fn find_repos(dir: &Path, out: &mut Vec<RepoEntry>) {
+fn find_repos(dir: &Path, blobs: &Path, out: &mut Vec<RepoEntry>) {
     if !dir.is_dir() {
         return;
     }
@@ -136,17 +140,46 @@ fn find_repos(dir: &Path, out: &mut Vec<RepoEntry>) {
         out.push(RepoEntry {
             path: dir.to_path_buf(),
             manifests_mtime: mtime,
-            bytes: dir_bytes(dir),
+            bytes: dir_bytes(dir) + repo_referenced_blob_bytes(dir, blobs),
         });
         return;
     }
     if let Ok(rd) = fs::read_dir(dir) {
         for ent in rd.flatten() {
             if ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                find_repos(&ent.path(), out);
+                find_repos(&ent.path(), blobs, out);
             }
         }
     }
+}
+
+fn repo_referenced_blob_bytes(repo_dir: &Path, blobs_root: &Path) -> u64 {
+    if !blobs_root.is_dir() {
+        return 0;
+    }
+    let mut digests = std::collections::BTreeSet::new();
+    for sub in ["_layers/sha256", "_manifests/revisions/sha256"] {
+        let dir = repo_dir.join(sub);
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.len() >= 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                digests.insert(name);
+            }
+        }
+    }
+    let mut total = 0u64;
+    for digest in digests {
+        let data = blobs_root
+            .join("sha256")
+            .join(&digest[..2])
+            .join(&digest)
+            .join("data");
+        if let Ok(meta) = fs::metadata(&data) {
+            total += meta.len();
+        }
+    }
+    total
 }
 
 #[derive(Clone, Copy)]
@@ -298,48 +331,82 @@ pub fn wait_inflight(path: &Path, limit: Duration) {
     }
 }
 
-pub fn execute(opts: &GcOptions) -> Result<Vec<PathBuf>, String> {
-    let mut removed = Vec::new();
-    if let Some(parent) = opts.readonly_flag.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+struct RegistryGuard {
+    readonly_flag: PathBuf,
+    restart_systemd: bool,
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        if self.restart_systemd {
+            let _ = Command::new("systemctl")
+                .args(["start", "arenad-registry"])
+                .status();
+        }
+        let _ = fs::remove_file(&self.readonly_flag);
     }
-    fs::write(&opts.readonly_flag, "1\n").map_err(|err| err.to_string())?;
-    wait_inflight(
-        &opts.inflight_path,
-        Duration::from_secs(if opts.manage_systemd { 30 } else { 0 }),
-    );
-    if opts.manage_systemd {
-        let _ = Command::new("systemctl")
-            .args(["stop", "arenad-registry"])
-            .status();
-        let config = opts.state_dir.join("registry/config.yml");
-        if Path::new("/usr/local/bin/registry").is_file() && config.is_file() {
-            let _ = Command::new("/usr/local/bin/registry")
-                .args([
-                    "garbage-collect",
-                    "--delete-untagged",
-                    &config.to_string_lossy(),
-                ])
+}
+
+struct ServiceRestartGuard {
+    unit: &'static str,
+    active: bool,
+}
+
+impl Drop for ServiceRestartGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = Command::new("systemctl")
+                .args(["start", self.unit])
                 .status();
         }
     }
-    let repo_root = opts
-        .state_dir
-        .join("registry/data/docker/registry/v2/repositories");
-    if repo_root.is_dir() {
-        let repos = collect_repos(&repo_root);
-        let used = dir_bytes(&repo_root);
-        for path in evict_repos(&repos, used, opts.registry_cap) {
-            fs::remove_dir_all(&path).map_err(|err| err.to_string())?;
-            removed.push(path);
+}
+
+pub fn execute(opts: &GcOptions) -> Result<Vec<PathBuf>, String> {
+    let mut removed = Vec::new();
+    {
+        if let Some(parent) = opts.readonly_flag.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
+        fs::write(&opts.readonly_flag, "1\n").map_err(|err| err.to_string())?;
+        let mut guard = RegistryGuard {
+            readonly_flag: opts.readonly_flag.clone(),
+            restart_systemd: false,
+        };
+        wait_inflight(
+            &opts.inflight_path,
+            Duration::from_secs(if opts.manage_systemd { 30 } else { 0 }),
+        );
+        if opts.manage_systemd {
+            let _ = Command::new("systemctl")
+                .args(["stop", "arenad-registry"])
+                .status();
+            guard.restart_systemd = true;
+        }
+        let v2_root = opts.state_dir.join("registry/data/docker/registry/v2");
+        let repo_root = v2_root.join("repositories");
+        if repo_root.is_dir() {
+            let repos = collect_repos(&repo_root);
+            let used = dir_bytes(&v2_root);
+            for path in evict_repos(&repos, used, opts.registry_cap) {
+                fs::remove_dir_all(&path).map_err(|err| err.to_string())?;
+                removed.push(path);
+            }
+        }
+        if opts.manage_systemd {
+            let config = opts.state_dir.join("registry/config.yml");
+            if Path::new("/usr/local/bin/registry").is_file() && config.is_file() {
+                let _ = Command::new("/usr/local/bin/registry")
+                    .args([
+                        "garbage-collect",
+                        "--delete-untagged",
+                        &config.to_string_lossy(),
+                    ])
+                    .status();
+            }
+        }
+        drop(guard);
     }
-    if opts.manage_systemd {
-        let _ = Command::new("systemctl")
-            .args(["start", "arenad-registry"])
-            .status();
-    }
-    let _ = fs::remove_file(&opts.readonly_flag);
     trim_language(
         &opts.state_dir.join("crates"),
         LangKind::Crates,
@@ -366,6 +433,7 @@ pub fn execute(opts: &GcOptions) -> Result<Vec<PathBuf>, String> {
                 opts.devpi_init.as_deref(),
                 passwd,
                 opts.devpi_cap,
+                opts.manage_systemd,
             )?;
         }
     }
@@ -417,10 +485,25 @@ pub fn rebuild_devpi(
     devpi_init: Option<&Path>,
     passwd_file: &Path,
     cap: u64,
+    manage_systemd: bool,
 ) -> Result<bool, String> {
     if !serverdir.exists() || dir_bytes(serverdir) <= cap {
         return Ok(false);
     }
+    let _restart = if manage_systemd {
+        let _ = Command::new("systemctl")
+            .args(["stop", "arenad-devpi"])
+            .status();
+        ServiceRestartGuard {
+            unit: "arenad-devpi",
+            active: true,
+        }
+    } else {
+        ServiceRestartGuard {
+            unit: "arenad-devpi",
+            active: false,
+        }
+    };
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()

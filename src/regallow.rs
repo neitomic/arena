@@ -66,16 +66,50 @@ pub fn decide(method: &str, path: &str, allow: &BTreeSet<String>, readonly: bool
 
 /// `/v2/<name>/manifests/<ref>` and `/v2/<name>/blobs/<digest>`.
 pub fn repository(path: &str) -> Option<String> {
+    if path.contains("..")
+        || path.contains("//")
+        || path.contains('%')
+        || path.contains('\\')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
     let rest = path.strip_prefix("/v2/")?;
     for marker in ["/manifests/", "/blobs/"] {
         if let Some(idx) = rest.rfind(marker) {
             let name = &rest[..idx];
-            if !name.is_empty() && !name.contains("..") {
+            let tail = &rest[idx + marker.len()..];
+            if valid_repo_name(name) && valid_reference(tail) {
                 return Some(name.to_string());
             }
         }
     }
     None
+}
+
+fn valid_repo_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    name.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    })
+}
+
+fn valid_reference(tail: &str) -> bool {
+    !tail.is_empty()
+        && tail.len() <= 255
+        && !tail.contains('/')
+        && tail != "."
+        && tail != ".."
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'))
 }
 
 #[derive(Clone)]
@@ -120,11 +154,13 @@ struct Shared {
 }
 
 fn handle_client(mut client: TcpStream, peer: SocketAddr, shared: &Shared) -> io::Result<()> {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
     shared.inflight.fetch_add(1, Ordering::SeqCst);
     write_inflight(shared);
     let result = (|| {
         let mut reader = io::BufReader::new(client.try_clone()?);
-        let req = http_codec::read_request(&mut reader)?;
+        let req = http_codec::read_request_limited(&mut reader, 0)?;
         let allow = load_allowlist(&shared.cfg.allowlist);
         let readonly = shared.cfg.readonly_flag.is_file();
         let decision = decide(&req.method, &req.path, &allow, readonly);
@@ -164,6 +200,8 @@ fn handle_client(mut client: TcpStream, peer: SocketAddr, shared: &Shared) -> io
                 write_counters(shared);
                 let mut upstream =
                     TcpStream::connect_timeout(&shared.cfg.upstream, Duration::from_secs(2))?;
+                let _ = upstream.set_read_timeout(Some(Duration::from_secs(300)));
+                let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
                 write_upstream(&mut upstream, &req)?;
                 io::copy(&mut upstream, &mut client)?;
                 Ok(())
@@ -176,13 +214,22 @@ fn handle_client(mut client: TcpStream, peer: SocketAddr, shared: &Shared) -> io
 }
 
 fn write_upstream(stream: &mut TcpStream, req: &Request) -> io::Result<()> {
+    if req.path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad path"));
+    }
     let target = if req.query.is_empty() {
         req.path.clone()
     } else {
         let query = req
             .query
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    http_codec::percent_encode(k),
+                    http_codec::percent_encode(v)
+                )
+            })
             .collect::<Vec<_>>()
             .join("&");
         format!("{}?{query}", req.path)
@@ -190,6 +237,9 @@ fn write_upstream(stream: &mut TcpStream, req: &Request) -> io::Result<()> {
     write!(stream, "{} {target} HTTP/1.1\r\n", req.method)?;
     let mut saw_host = false;
     for (key, value) in strip_authorization(&req.headers) {
+        if key.contains(['\r', '\n', '\0']) || value.contains(['\r', '\n', '\0']) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad header"));
+        }
         if key.eq_ignore_ascii_case("connection") || key.eq_ignore_ascii_case("content-length") {
             continue;
         }
@@ -210,25 +260,31 @@ fn write_upstream(stream: &mut TcpStream, req: &Request) -> io::Result<()> {
     stream.flush()
 }
 
-fn write_counters(shared: &Shared) {
-    if let Some(parent) = shared.cfg.counters.parent() {
+fn write_atomic(path: &Path, body: &str) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn write_counters(shared: &Shared) {
     let body = format!(
         "allow={}\ndeny={}\n",
         shared.allow.load(Ordering::SeqCst),
         shared.deny.load(Ordering::SeqCst)
     );
-    let _ = fs::write(&shared.cfg.counters, body);
+    write_atomic(&shared.cfg.counters, &body);
 }
 
 fn write_inflight(shared: &Shared) {
-    if let Some(parent) = shared.cfg.inflight_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(
+    write_atomic(
         &shared.cfg.inflight_path,
-        shared.inflight.load(Ordering::SeqCst).to_string(),
+        &shared.inflight.load(Ordering::SeqCst).to_string(),
     );
 }
 
@@ -279,6 +335,33 @@ mod tests {
         assert!(matches!(
             decide("GET", "/v2/library/postgres/manifests/16", &allow, true),
             Decision::Deny { status: 503, .. }
+        ));
+        assert!(matches!(
+            decide(
+                "GET",
+                "/v2/library/postgres/manifests/../../../_catalog",
+                &allow,
+                false
+            ),
+            Decision::Deny { status: 403, .. }
+        ));
+        assert!(matches!(
+            decide(
+                "GET",
+                "/v2/library/postgres/manifests/../../library/redis/blobs/sha256:abc",
+                &allow,
+                false
+            ),
+            Decision::Deny { status: 403, .. }
+        ));
+        assert!(matches!(
+            decide(
+                "GET",
+                "/v2/library/postgres/manifests/%2e%2e/evil",
+                &allow,
+                false
+            ),
+            Decision::Deny { status: 403, .. }
         ));
     }
 

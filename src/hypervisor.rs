@@ -31,6 +31,27 @@ pub struct NetOverride {
     pub host_dev_name: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct DriveConfig {
+    pub drive_id: String,
+    pub path_on_host: String,
+    pub is_root_device: bool,
+    pub is_read_only: bool,
+}
+
+/// Secondary `virtio-blk` drive definitions baked into a template snapshot so
+/// persistent ext4 volumes can be hardlinked at `/vol{i}.ext4` before restore.
+pub fn volume_drives(slots: u8) -> Vec<DriveConfig> {
+    (0..slots)
+        .map(|slot| DriveConfig {
+            drive_id: crate::volume::drive_id(slot),
+            path_on_host: format!("/{}", crate::volume::jail_filename(slot)),
+            is_root_device: false,
+            is_read_only: false,
+        })
+        .collect()
+}
+
 pub fn load_request() -> LoadRequest {
     LoadRequest {
         snapshot_path: "/snapshot".into(),
@@ -121,5 +142,19 @@ mod tests {
         assert!(value.get("vsock_override").is_none());
         assert!(value.get("clock_realtime").is_none());
         assert!(value.get("track_dirty_pages").is_none());
+    }
+
+    #[test]
+    fn volume_drive_definitions_use_jail_paths() {
+        let drives = volume_drives(2);
+        assert_eq!(drives.len(), 2);
+        let first = serde_json::to_value(&drives[0]).unwrap();
+        assert_eq!(first["drive_id"], "vol0");
+        assert_eq!(first["path_on_host"], "/vol0.ext4");
+        assert_eq!(first["is_root_device"], false);
+        assert_eq!(first["is_read_only"], false);
+        let second = serde_json::to_value(&drives[1]).unwrap();
+        assert_eq!(second["drive_id"], "vol1");
+        assert_eq!(second["path_on_host"], "/vol1.ext4");
     }
 }

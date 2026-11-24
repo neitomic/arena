@@ -73,6 +73,10 @@ pub struct Manifest {
     pub vcpu: u32,
     pub rootfs_bytes: u64,
     pub images: Vec<String>,
+    #[serde(default)]
+    pub volume_slots: u8,
+    #[serde(default)]
+    pub volume_bytes: u64,
 }
 
 #[derive(Debug, Clone)]

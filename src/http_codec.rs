@@ -1,4 +1,8 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+
+const MAX_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -121,25 +125,59 @@ pub fn read_request_limited(reader: &mut impl BufRead, max_body: usize) -> io::R
         if line.is_empty() {
             break;
         }
+        if headers.len() >= MAX_HEADERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many headers",
+            ));
+        }
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header"))?;
         headers.push((name.trim().to_string(), value.trim().to_string()));
     }
-    let len = headers
+    if headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-        .unwrap_or(0);
+        .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "transfer-encoding on request is not supported",
+        ));
+    }
+    let mut len: Option<usize> = None;
+    for (k, v) in &headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            let parsed = v
+                .parse::<usize>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
+            if let Some(prev) = len {
+                if prev != parsed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "conflicting content-length",
+                    ));
+                }
+            }
+            len = Some(parsed);
+        }
+    }
+    let len = len.unwrap_or(0);
     if len > max_body {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "file_too_large",
         ));
     }
-    let mut body = vec![0; len];
+    let mut body = Vec::new();
     if len > 0 {
-        reader.read_exact(&mut body)?;
+        let n = reader.by_ref().take(len as u64).read_to_end(&mut body)?;
+        if n != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated body",
+            ));
+        }
     }
     Ok(Request {
         method,
@@ -148,6 +186,87 @@ pub fn read_request_limited(reader: &mut impl BufRead, max_body: usize) -> io::R
         headers,
         body,
     })
+}
+
+#[derive(Debug)]
+pub struct ResponseHead {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
+impl ResponseHead {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn is_chunked(&self) -> bool {
+        self.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    }
+}
+
+pub fn read_response_head(reader: &mut impl BufRead) -> io::Result<ResponseHead> {
+    let status_line = read_line(reader)?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "status"))?;
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line(reader)?;
+        if line.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many headers",
+            ));
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header"))?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    Ok(ResponseHead { status, headers })
+}
+
+pub fn read_next_chunk(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let line = read_line(reader)?;
+    let size_txt = line.split(';').next().unwrap_or("").trim();
+    let size = usize::from_str_radix(size_txt, 16)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if size > MAX_CHUNK_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chunk exceeds limit",
+        ));
+    }
+    if size == 0 {
+        loop {
+            let trailer = read_line(reader)?;
+            if trailer.is_empty() {
+                break;
+            }
+        }
+        return Ok(None);
+    }
+    let mut chunk = Vec::new();
+    let n = reader.by_ref().take(size as u64).read_to_end(&mut chunk)?;
+    if n != size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated chunk",
+        ));
+    }
+    let _crlf = read_line(reader)?;
+    Ok(Some(chunk))
 }
 
 #[derive(Debug)]
@@ -167,41 +286,30 @@ impl Incoming {
 }
 
 pub fn read_response(reader: &mut impl BufRead) -> io::Result<Incoming> {
-    let status_line = read_line(reader)?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "status"))?;
-    let mut headers = Vec::new();
-    loop {
-        let line = read_line(reader)?;
-        if line.is_empty() {
-            break;
-        }
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header"))?;
-        headers.push((name.trim().to_string(), value.trim().to_string()));
-    }
-    let chunked = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
-    });
+    let head = read_response_head(reader)?;
+    let chunked = head.is_chunked();
     // Firecracker answers successful PUTs with `204 No Content` and no
     // Content-Length, and it leaves the socket open. Reading to EOF here
     // blocks forever, so the create call never returns.
-    let body = if status == 204 || status == 304 {
+    let body = if head.status == 204 || head.status == 304 {
         Vec::new()
     } else if chunked {
         read_chunks(reader)?
-    } else if let Some(len) = headers
+    } else if let Some(len) = head
+        .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<usize>().ok())
     {
-        let mut body = vec![0; len];
+        let mut body = Vec::new();
         if len > 0 {
-            reader.read_exact(&mut body)?;
+            let n = reader.by_ref().take(len as u64).read_to_end(&mut body)?;
+            if n != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated response body",
+                ));
+            }
         }
         body
     } else {
@@ -210,8 +318,8 @@ pub fn read_response(reader: &mut impl BufRead) -> io::Result<Incoming> {
         body
     };
     Ok(Incoming {
-        status,
-        headers,
+        status: head.status,
+        headers: head.headers,
         body,
     })
 }
@@ -250,39 +358,32 @@ pub fn patch_json(
 
 fn read_chunks(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
-    loop {
-        let line = read_line(reader)?;
-        let size_txt = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_txt, 16)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        if size == 0 {
-            loop {
-                let trailer = read_line(reader)?;
-                if trailer.is_empty() {
-                    break;
-                }
-            }
-            break;
-        }
-        let mut chunk = vec![0; size];
-        reader.read_exact(&mut chunk)?;
+    while let Some(chunk) = read_next_chunk(reader)? {
         body.extend_from_slice(&chunk);
-        let _crlf = read_line(reader)?;
     }
     Ok(body)
 }
 
 fn read_line(reader: &mut impl BufRead) -> io::Result<String> {
     let mut buf = Vec::new();
-    let n = reader.read_until(b'\n', &mut buf)?;
+    let n = reader
+        .by_ref()
+        .take((MAX_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+    }
+    if buf.len() > MAX_LINE_BYTES && buf.last() != Some(&b'\n') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
     }
     if buf.last() == Some(&b'\n') {
         buf.pop();
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
+    }
+    if buf.len() > MAX_LINE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
     }
     String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
@@ -302,14 +403,23 @@ fn split_target(target: &str) -> (String, Vec<(String, String)>) {
     (path.to_string(), query)
 }
 
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -322,6 +432,19 @@ fn percent_decode(text: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn reason_phrase(status: u16) -> &'static str {
@@ -408,5 +531,39 @@ mod tests {
             std::str::from_utf8(&incoming.body).unwrap(),
             "{\"stream\":\"stdout\",\"data\":\"hi\"}\n"
         );
+    }
+
+    #[test]
+    fn percent_decode_handles_multibyte_utf8_without_panicking() {
+        let req = read_request(&mut Cursor::new(
+            "GET /v1/sandboxes?x=%aé&y=%2Fwork HTTP/1.1\r\nHost: x\r\n\r\n",
+        ))
+        .unwrap();
+        assert_eq!(req.query_value("x"), Some("%aé"));
+        assert_eq!(req.query_value("y"), Some("/work"));
+    }
+
+    #[test]
+    fn rejects_bad_or_conflicting_content_length_and_long_lines() {
+        assert!(
+            read_request(&mut Cursor::new(
+                "POST /x HTTP/1.1\r\nContent-Length: nope\r\n\r\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            read_request(&mut Cursor::new(
+                "POST /x HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab"
+            ))
+            .is_err()
+        );
+        assert!(
+            read_request(&mut Cursor::new(
+                "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ))
+            .is_err()
+        );
+        let long = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_LINE_BYTES + 10));
+        assert!(read_request(&mut Cursor::new(long)).is_err());
     }
 }

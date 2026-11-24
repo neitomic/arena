@@ -130,6 +130,8 @@ pub struct PublishRequest {
     pub rootfs: PathBuf,
     pub snapshot: PathBuf,
     pub mem: PathBuf,
+    pub volume_slots: u8,
+    pub volume_bytes: u64,
 }
 
 pub fn publish(req: &PublishRequest) -> Result<Manifest, ApiError> {
@@ -182,6 +184,20 @@ pub fn publish(req: &PublishRequest) -> Result<Manifest, ApiError> {
         file_sha256(&req.agent).map_err(|err| ApiError::bad_request(err.to_string()))?;
     let artifact = hash_files([&req.rootfs, &req.snapshot, &req.mem])
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    if req.volume_slots > crate::volume::MAX_SLOTS {
+        return Err(ApiError::bad_request(format!(
+            "volume_slots {} exceeds max {}",
+            req.volume_slots,
+            crate::volume::MAX_SLOTS
+        )));
+    }
+    let volume_bytes = if req.volume_slots == 0 {
+        0
+    } else if req.volume_bytes == 0 {
+        crate::volume::DEFAULT_BYTES
+    } else {
+        req.volume_bytes
+    };
     let manifest = Manifest {
         schema: 1,
         name: spec.name.clone(),
@@ -198,6 +214,8 @@ pub fn publish(req: &PublishRequest) -> Result<Manifest, ApiError> {
         vcpu: spec.guest.vcpu,
         rootfs_bytes: rootfs_meta.len(),
         images: merged.docker.images.clone(),
+        volume_slots: req.volume_slots,
+        volume_bytes,
     };
     let dest = req
         .state_dir
@@ -338,7 +356,7 @@ fn copy_sparse(from: &Path, to: &Path) -> io::Result<()> {
         src.seek(SeekFrom::Start(data))?;
         dst.seek(SeekFrom::Start(data))?;
         let mut left = end - data;
-        let mut buf = [0u8; 1024 * 1024];
+        let mut buf = vec![0u8; 1024 * 1024];
         while left > 0 {
             let want = left.min(buf.len() as u64) as usize;
             let n = src.read(&mut buf[..want])?;
@@ -401,6 +419,18 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("publish") => {
+            let volume_slots = match opt_flag(args, "--volume-slots") {
+                Some(raw) => raw
+                    .parse::<u8>()
+                    .map_err(|_| format!("bad --volume-slots {raw}"))?,
+                None => 0,
+            };
+            let volume_bytes = match opt_flag(args, "--volume-bytes") {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("bad --volume-bytes {raw}"))?,
+                None => 0,
+            };
             let req = PublishRequest {
                 spec_path: PathBuf::from(flag(args, "--spec")?),
                 state_dir: PathBuf::from(flag(args, "--state-dir")?),
@@ -409,6 +439,8 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
                 rootfs: PathBuf::from(flag(args, "--rootfs")?),
                 snapshot: PathBuf::from(flag(args, "--snapshot")?),
                 mem: PathBuf::from(flag(args, "--mem")?),
+                volume_slots,
+                volume_bytes,
             };
             let manifest = publish(&req).map_err(|err| err.to_string())?;
             println!(
@@ -417,15 +449,54 @@ pub fn dispatch(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        _ => Err("usage: template-build render|publish ...".into()),
+        Some("volume-drives") => {
+            let slots = match opt_flag(args, "--slots") {
+                Some(raw) => raw
+                    .parse::<u8>()
+                    .map_err(|_| format!("bad --slots {raw}"))?,
+                None => crate::volume::DEFAULT_SLOTS,
+            };
+            if slots > crate::volume::MAX_SLOTS {
+                return Err(format!(
+                    "--slots {slots} exceeds max {}",
+                    crate::volume::MAX_SLOTS
+                ));
+            }
+            let bytes = match opt_flag(args, "--bytes") {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("bad --bytes {raw}"))?,
+                None => crate::volume::DEFAULT_BYTES,
+            };
+            if let Some(dir) = opt_flag(args, "--dir") {
+                let dir = Path::new(&dir);
+                for slot in 0..slots {
+                    let path = dir.join(crate::volume::jail_filename(slot));
+                    if !path.exists() {
+                        crate::volume::create_sparse_placeholder(&path, bytes)
+                            .map_err(|err| format!("{}: {err}", path.display()))?;
+                    }
+                }
+            }
+            let drives = crate::hypervisor::volume_drives(slots);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&drives).map_err(|err| err.to_string())?
+            );
+            Ok(())
+        }
+        _ => Err("usage: template-build render|publish|volume-drives ...".into()),
     }
 }
 
-fn flag(args: &[String], name: &str) -> Result<String, String> {
+fn opt_flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find(|pair| pair[0] == name)
         .map(|pair| pair[1].clone())
-        .ok_or_else(|| format!("missing {name}"))
+}
+
+fn flag(args: &[String], name: &str) -> Result<String, String> {
+    opt_flag(args, name).ok_or_else(|| format!("missing {name}"))
 }
 
 #[cfg(test)]
@@ -540,10 +611,14 @@ mod tests {
             rootfs: blob.clone(),
             snapshot: blob.clone(),
             mem: blob.clone(),
+            volume_slots: crate::volume::DEFAULT_SLOTS,
+            volume_bytes: 0,
         })
         .unwrap();
         assert_eq!(published.name, "base");
         assert_eq!(published.firecracker_version, "v1.12.1");
+        assert_eq!(published.volume_slots, crate::volume::DEFAULT_SLOTS);
+        assert_eq!(published.volume_bytes, crate::volume::DEFAULT_BYTES);
         let again = publish(&PublishRequest {
             spec_path: dir.join("templates/base/1.0.0/template.toml"),
             state_dir: dir.clone(),
@@ -552,6 +627,8 @@ mod tests {
             rootfs: blob.clone(),
             snapshot: blob.clone(),
             mem: blob.clone(),
+            volume_slots: 0,
+            volume_bytes: 0,
         });
         assert!(again.is_err());
         let node_spec = dir.join("node.toml");
@@ -564,6 +641,8 @@ mod tests {
             rootfs: blob.clone(),
             snapshot: blob.clone(),
             mem: blob,
+            volume_slots: 0,
+            volume_bytes: 0,
         })
         .unwrap();
         assert!(node.images.iter().any(|image| image == "node:22"));

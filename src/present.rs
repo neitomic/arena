@@ -218,7 +218,7 @@ if [ -f "$d/out" ]; then
 fi
 printf '%s %s\n' "$alive" "$size"
 if [ "$size" -gt "$off" ]; then
-  tail -c +"$((off + 1))" "$d/out"
+  tail -c +"$((off + 1))" "$d/out" | head -c "$((size - off))"
 fi
 "#
 }
@@ -329,6 +329,7 @@ mod tests {
         assert!(!start.contains("stty -echo"));
         assert!(start.contains("PS1='${label}:\\w\\$ '"));
         assert!(shell_poll_script().contains("tail -c"));
+        assert!(shell_poll_script().contains("head -c"));
         assert!(shell_send_script().contains("base64 -d"));
         assert!(shell_resize_script().contains("stty -F"));
         assert_eq!(shell_term("xterm-256color"), "xterm-256color");

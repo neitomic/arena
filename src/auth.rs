@@ -53,6 +53,16 @@ pub fn parse_starttime(stat: &str) -> Option<u64> {
     fields.get(19)?.parse().ok()
 }
 
+pub fn parse_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 pub fn allow(cred: Cred, groups: &[u32], allowed_gids: &[u32]) -> bool {
     if cred.uid == 0 {
         return true;
@@ -64,14 +74,14 @@ pub fn allow(cred: Cred, groups: &[u32], allowed_gids: &[u32]) -> bool {
 }
 
 pub fn authorize_pid(cred: Cred, allowed_gids: &[u32]) -> Result<(), ApiError> {
-    if cred.uid == 0 {
+    if cred.uid == 0 || allowed_gids.contains(&cred.gid) {
         return Ok(());
     }
     let start_a = read_starttime(cred.pid).map_err(|_| ApiError::forbidden())?;
     let status = fs::read_to_string(format!("/proc/{}/status", cred.pid))
         .map_err(|_| ApiError::forbidden())?;
     let start_b = read_starttime(cred.pid).map_err(|_| ApiError::forbidden())?;
-    if start_a != start_b {
+    if start_a != start_b || parse_uid(&status) != Some(cred.uid) {
         return Err(ApiError::forbidden());
     }
     let groups = parse_groups(&status);

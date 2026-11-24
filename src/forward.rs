@@ -1,23 +1,22 @@
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::FromRawFd;
-use std::os::unix::io::IntoRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use nix::sched::CloneFlags;
 
-pub fn publish(sandbox_id: &str, guest_port: u16) -> io::Result<u16> {
-    if !(1..65535).contains(&guest_port) {
+pub fn publish(sandbox_id: &str, guest_port: u16) -> io::Result<(u16, Child)> {
+    if guest_port == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "port"));
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
-    let fd = listener.into_raw_fd();
+    let fd = listener.as_raw_fd();
     let exe = std::env::current_exe()?;
     let mut child = Command::new(exe);
     child
@@ -44,13 +43,13 @@ pub fn publish(sandbox_id: &str, guest_port: u16) -> io::Result<u16> {
         });
     }
     let mut child = child.spawn()?;
+    // Close parent's copy of the listening socket now that the child holds fd 3.
+    drop(listener);
     let mut stdout = child.stdout.take().expect("stdout");
     let mut line = String::new();
     io::BufReader::new(&mut stdout).read_line(&mut line)?;
     if line.trim() == "ok" {
-        // The helper keeps running. Leak the child so the proxy outlives this call.
-        std::mem::forget(child);
-        Ok(port)
+        Ok((port, child))
     } else {
         let _ = child.kill();
         let _ = child.wait();
@@ -88,8 +87,12 @@ pub fn run_helper(netns: &Path, guest_port: u16) -> io::Result<()> {
 }
 
 fn tunnel(mut client: TcpStream, mut guest: TcpStream) {
-    let mut client_r = client.try_clone().expect("clone");
-    let mut guest_w = guest.try_clone().expect("clone");
+    let Ok(mut client_r) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut guest_w) = guest.try_clone() else {
+        return;
+    };
     let worker = thread::spawn(move || {
         let _ = io::copy(&mut client_r, &mut guest_w);
         let _ = guest_w.shutdown(std::net::Shutdown::Write);

@@ -18,6 +18,7 @@ use crate::protocol::{
 };
 
 const FLUSH_AT: usize = 16 * 1024;
+const MAX_REQUEST_LINE: usize = 1024 * 1024;
 
 pub fn docker_info_ok() -> bool {
     let mut child = match Command::new("docker")
@@ -112,6 +113,12 @@ fn read_line_raw<R: Read>(reader: &mut R) -> io::Result<String> {
         if byte[0] == b'\n' {
             break;
         }
+        if buf.len() >= MAX_REQUEST_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request line too long",
+            ));
+        }
         buf.push(byte[0]);
     }
     String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
@@ -174,7 +181,7 @@ fn write_file<W: Write>(
     let mut perms = file.metadata()?.permissions();
     use std::os::unix::fs::PermissionsExt;
     perms.set_mode(mode);
-    fs::set_permissions(&dest, perms)?;
+    file.set_permissions(perms)?;
     write_event(
         writer,
         &GuestEvent::OkWrote {
@@ -318,13 +325,23 @@ fn run_exec<W: Write>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = command.spawn()?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return write_event(
+                writer,
+                &GuestEvent::Error {
+                    id: id.into(),
+                    message: format!("spawn {}: {err}", cmd[0]),
+                },
+            );
+        }
+    };
     let stdout = child.stdout.take().expect("stdout");
     let stderr = child.stderr.take().expect("stderr");
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
     spawn_reader(stdout, true, tx.clone());
     spawn_reader(stderr, false, tx);
-    drop_sender_placeholder();
     let deadline = Instant::now() + Duration::from_secs(timeout_s.max(1));
     let mut pending_out = Vec::new();
     let mut pending_err = Vec::new();
@@ -342,7 +359,10 @@ fn run_exec<W: Write>(
                     flush_stream(writer, id, is_out, buf)?;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                flush_stream(writer, id, true, &mut pending_out)?;
+                flush_stream(writer, id, false, &mut pending_err)?;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 flush_stream(writer, id, true, &mut pending_out)?;
                 flush_stream(writer, id, false, &mut pending_err)?;
@@ -353,7 +373,10 @@ fn run_exec<W: Write>(
                         let _ = child.wait();
                         break 124;
                     }
-                    None => continue,
+                    None => {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
                 }
             }
         }
@@ -365,14 +388,28 @@ fn run_exec<W: Write>(
             break 124;
         }
         if let Some(status) = child.try_wait()? {
-            // Drain remaining reader output.
-            while let Ok((is_out, bytes)) = rx.try_recv() {
-                let buf = if is_out {
-                    &mut pending_out
-                } else {
-                    &mut pending_err
-                };
-                buf.extend_from_slice(&bytes);
+            // Wait briefly for reader threads to finish draining pipe buffers.
+            let drain_until = (Instant::now() + Duration::from_millis(500)).min(deadline);
+            loop {
+                let wait = drain_until.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(wait) {
+                    Ok((is_out, bytes)) => {
+                        let buf = if is_out {
+                            &mut pending_out
+                        } else {
+                            &mut pending_err
+                        };
+                        buf.extend_from_slice(&bytes);
+                        if buf.len() >= FLUSH_AT {
+                            flush_stream(writer, id, is_out, buf)?;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                    | Err(mpsc::RecvTimeoutError::Timeout) => break,
+                }
             }
             flush_stream(writer, id, true, &mut pending_out)?;
             flush_stream(writer, id, false, &mut pending_err)?;
@@ -387,8 +424,6 @@ fn run_exec<W: Write>(
         },
     )
 }
-
-fn drop_sender_placeholder() {}
 
 fn spawn_reader<R>(mut reader: R, is_out: bool, tx: mpsc::Sender<(bool, Vec<u8>)>)
 where
@@ -503,6 +538,9 @@ pub fn listen_vsock() -> io::Result<()> {
         let client = unsafe { libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) };
         if client < 0 {
             let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             unsafe { libc::close(fd) };
             return Err(err);
         }

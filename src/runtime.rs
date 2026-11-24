@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,8 +27,10 @@ use crate::netns::{self, Slot};
 use crate::protocol::GuestRequest;
 use crate::quota::{self, QuotaState};
 use crate::template::{self, Published};
+use crate::volume::{self, Persist};
 
 pub const COMPILED_PINS: &str = include_str!("../deploy/VERSION");
+pub const MAX_AGENT_LINE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Meta {
@@ -91,9 +93,53 @@ pub struct Created {
     pub persists: Vec<crate::volume::Persist>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxState {
+    Creating,
+    Running,
+    Destroying,
+}
+
 pub struct Sandbox {
     pub meta: Meta,
+    pub state: SandboxState,
     pub busy: bool,
+    pub child: Option<Child>,
+    pub forward_children: Vec<Child>,
+}
+
+pub fn lock_sandboxes(app: &App) -> MutexGuard<'_, BTreeMap<String, Sandbox>> {
+    app.sandboxes.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+pub fn read_line_limited(reader: &mut impl BufRead, max: usize) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    if buf.len() > max && buf.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "guest line too long",
+        ));
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    if buf.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "guest line too long",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 pub struct Destroyed {
@@ -216,6 +262,13 @@ fn resolve_image_launch(
     }))
 }
 
+#[derive(Debug, Clone)]
+struct AttachedVolume {
+    slot: u8,
+    spec: Persist,
+    fresh: bool,
+}
+
 pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError> {
     let image = resolve_image_launch(&app.config.paths.state_dir, &body)?;
     if let Some(image) = &image {
@@ -225,20 +278,7 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
         body.template_version = Some(version.to_string());
     }
     let catalog = template::load_catalog(&app.config.paths.state_dir.join("templates"))?;
-    let live: Vec<u32> = app
-        .sandboxes
-        .lock()
-        .expect("sandboxes")
-        .values()
-        .map(|s| s.meta.mem_mib)
-        .collect();
-    let (published, mem, vcpu, ttl) = validate_create(
-        &catalog,
-        &app.config.limits,
-        &live,
-        &app.firecracker_pin,
-        &body,
-    )?;
+    let persists = normalize_persists(&body.persists)?;
     let name = match body
         .name
         .as_deref()
@@ -247,23 +287,70 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
     {
         Some(name) => {
             crate::present::validate_name(name).map_err(ApiError::bad_request)?;
-            let taken = app
-                .sandboxes
-                .lock()
-                .expect("sandboxes")
-                .values()
-                .any(|sandbox| sandbox.meta.name == name);
-            if taken {
-                return Err(ApiError::bad_request(format!("name {name} is in use")));
-            }
             name.to_string()
         }
         None => String::new(),
     };
-    let persists = normalize_persists(&body.persists)?;
-    ensure_volumes_free(app, &persists)?;
-    let slot = allocate_slot(&app.sandboxes.lock().expect("sandboxes"))?;
-    let id = format!("sb-{}", Ulid::new());
+
+    let (published, mem, vcpu, ttl, slot, id) = {
+        let mut map = lock_sandboxes(app);
+        let live: Vec<u32> = map.values().map(|s| s.meta.mem_mib).collect();
+        let (published, mem, vcpu, ttl) = validate_create(
+            &catalog,
+            &app.config.limits,
+            &live,
+            &app.firecracker_pin,
+            &body,
+        )?;
+        validate_volume_capacity(&published, &persists)?;
+        if !name.is_empty() && map.values().any(|sandbox| sandbox.meta.name == name) {
+            return Err(ApiError::bad_request(format!("name {name} is in use")));
+        }
+        for spec in &persists {
+            let taken = map.values().any(|sandbox| {
+                sandbox
+                    .meta
+                    .persists
+                    .iter()
+                    .any(|have| have.name == spec.name)
+            });
+            if taken {
+                return Err(ApiError::bad_request(format!(
+                    "volume {} is in use",
+                    spec.name
+                )));
+            }
+        }
+        let slot = allocate_slot(&map, app.config.limits.max_sandboxes)?;
+        let id = format!("sb-{}", Ulid::new());
+        let placeholder = Meta {
+            sandbox_id: id.clone(),
+            template: published.manifest.name.clone(),
+            template_version: published.manifest.version.clone(),
+            spec_sha256: published.manifest.spec_sha256.clone(),
+            slot: slot.index,
+            mem_mib: mem,
+            vcpu,
+            created_at: String::new(),
+            expires_at: String::new(),
+            pid: 0,
+            forwards: Vec::new(),
+            name: name.clone(),
+            persists: persists.clone(),
+        };
+        map.insert(
+            id.clone(),
+            Sandbox {
+                meta: placeholder,
+                state: SandboxState::Creating,
+                busy: false,
+                child: None,
+                forward_children: Vec::new(),
+            },
+        );
+        (published, mem, vcpu, ttl, slot, id)
+    };
+
     let started = Instant::now();
     let sandbox_dir = app.config.paths.state_dir.join("sandboxes").join(&id);
     let jail_root = app
@@ -273,40 +360,51 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
         .join("jails/firecracker")
         .join(&id)
         .join("root");
-    if let Err(err) = launch(
+
+    let fail_create = |child: Option<Child>, pid: Option<u32>, slot: Slot, err: ApiError| {
+        let _ = teardown(
+            app,
+            &id,
+            slot,
+            &sandbox_dir,
+            &jail_root,
+            child,
+            Vec::new(),
+            pid,
+        );
+        lock_sandboxes(app).remove(&id);
+        Err(err)
+    };
+
+    let (child, attached) = match launch(
         app,
         &published,
         &id,
         slot.clone(),
         mem,
         vcpu,
+        &persists,
         &sandbox_dir,
         &jail_root,
     ) {
-        let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, None);
-        return Err(err);
-    }
-    let pid = read_jail_pid(&jail_root);
+        Ok(res) => res,
+        Err(err) => return fail_create(None, None, slot, err),
+    };
+    let pid = {
+        let jail_pid = read_jail_pid(&jail_root);
+        if jail_pid > 0 { jail_pid } else { child.id() }
+    };
     if let Some(image) = &image {
         let files = match crate::image::read_context(&image.dir) {
             Ok(files) => files,
-            Err(err) => {
-                let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
-                return Err(err);
-            }
+            Err(err) => return fail_create(Some(child), Some(pid), slot, err),
         };
         if let Err(err) = install_context(&jail_root.join("vsock.sock"), &files) {
-            let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
-            return Err(err);
+            return fail_create(Some(child), Some(pid), slot, err);
         }
     }
-    if let Err(err) = restore_persists(
-        &app.config.paths.state_dir,
-        &jail_root.join("vsock.sock"),
-        &persists,
-    ) {
-        let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
-        return Err(err);
+    if let Err(err) = mount_persists(&jail_root.join("vsock.sock"), &attached) {
+        return fail_create(Some(child), Some(pid), slot, err);
     }
     let ready_ms = started.elapsed().as_millis() as u64;
     let now = Utc::now();
@@ -333,31 +431,41 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
         vcpu,
         created_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
         expires_at: expires.to_rfc3339_opts(SecondsFormat::Secs, true),
-        pid: 0,
+        pid,
         forwards: Vec::new(),
         name: name.clone(),
         persists: persists.clone(),
     };
-    let mut meta = meta;
-    meta.pid = pid;
     if let Err(err) = fs::write(
         sandbox_dir.join("meta.json"),
         serde_json::to_vec_pretty(&meta).expect("meta"),
     ) {
-        let _ = teardown(app, &id, slot, &sandbox_dir, &jail_root, Some(pid));
-        return Err(ApiError::bad_request(err.to_string()));
+        return fail_create(
+            Some(child),
+            Some(pid),
+            slot,
+            ApiError::bad_request(err.to_string()),
+        );
     }
     let _ =
         std::os::unix::fs::symlink(jail_root.join("vsock.sock"), sandbox_dir.join("vsock.sock"));
-    app.sandboxes.lock().expect("sandboxes").insert(
-        id.clone(),
-        Sandbox {
-            meta: meta.clone(),
-            busy: false,
-        },
-    );
-    app.metrics
-        .set_sandboxes(app.sandboxes.lock().expect("sandboxes").len() as u64);
+    let running_count = {
+        let mut map = lock_sandboxes(app);
+        map.insert(
+            id.clone(),
+            Sandbox {
+                meta: meta.clone(),
+                state: SandboxState::Running,
+                busy: false,
+                child: Some(child),
+                forward_children: Vec::new(),
+            },
+        );
+        map.values()
+            .filter(|s| s.state == SandboxState::Running)
+            .count() as u64
+    };
+    app.metrics.set_sandboxes(running_count);
     app.metrics.observe_create(ready_ms as f64 / 1000.0);
     app.metrics.observe_ready(ready_ms as f64 / 1000.0);
     println!(
@@ -384,9 +492,36 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
     })
 }
 
-fn allocate_slot(live: &BTreeMap<String, Sandbox>) -> Result<Slot, ApiError> {
-    let used: Vec<u16> = live.values().map(|s| s.meta.slot).collect();
-    for index in 0..20 {
+fn validate_volume_capacity(published: &Published, persists: &[Persist]) -> Result<(), ApiError> {
+    if persists.is_empty() {
+        return Ok(());
+    }
+    let slots = published.manifest.volume_slots;
+    if slots == 0 {
+        return Err(ApiError::bad_request(format!(
+            "template {}@{} has no volume slots; rebuild with --volume-slots",
+            published.manifest.name, published.manifest.version
+        )));
+    }
+    if persists.len() > slots as usize {
+        return Err(ApiError::bad_request(format!(
+            "template {}@{} supports at most {slots} persistent volumes",
+            published.manifest.name, published.manifest.version
+        )));
+    }
+    if published.manifest.volume_bytes == 0 {
+        return Err(ApiError::bad_request(format!(
+            "template {}@{} has volume_bytes = 0",
+            published.manifest.name, published.manifest.version
+        )));
+    }
+    Ok(())
+}
+
+fn allocate_slot(live: &BTreeMap<String, Sandbox>, max_sandboxes: usize) -> Result<Slot, ApiError> {
+    let cap = max_sandboxes.clamp(1, 16_384) as u16;
+    let used: BTreeSet<u16> = live.values().map(|s| s.meta.slot).collect();
+    for index in 0..cap {
         if !used.contains(&index) {
             return Ok(netns::slot(index));
         }
@@ -394,6 +529,7 @@ fn allocate_slot(live: &BTreeMap<String, Sandbox>) -> Result<Slot, ApiError> {
     Err(ApiError::sandbox_limit("no free network slot"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch(
     app: &App,
     published: &Published,
@@ -401,9 +537,10 @@ fn launch(
     slot: Slot,
     mem: u32,
     vcpu: u32,
+    persists: &[Persist],
     sandbox_dir: &Path,
     jail_root: &Path,
-) -> Result<(), ApiError> {
+) -> Result<(Child, Vec<AttachedVolume>), ApiError> {
     fs::create_dir_all(sandbox_dir).map_err(|err| ApiError::bad_request(err.to_string()))?;
     let rootfs = sandbox_dir.join("rootfs.ext4");
     hostfs::reflink(&published.dir.join("rootfs.ext4"), &rootfs)
@@ -423,6 +560,45 @@ fn launch(
         Some(Gid::from_raw(VM_GID)),
     )
     .map_err(|err| ApiError::bad_request(format!("chown rootfs: {err}")))?;
+
+    let mut attached = Vec::new();
+    let slots = published.manifest.volume_slots;
+    let vol_bytes = if published.manifest.volume_bytes > 0 {
+        published.manifest.volume_bytes
+    } else {
+        volume::DEFAULT_BYTES
+    };
+    for idx in 0..slots {
+        let filename = volume::jail_filename(idx);
+        let jail_vol = jail_root.join(&filename);
+        let host_vol = if let Some(spec) = persists.get(idx as usize) {
+            let (path, fresh) =
+                volume::ensure_ext4(&app.config.paths.state_dir, &spec.name, vol_bytes)
+                    .map_err(|err| ApiError::bad_request(format!("volume {}: {err}", spec.name)))?;
+            attached.push(AttachedVolume {
+                slot: idx,
+                spec: spec.clone(),
+                fresh,
+            });
+            path
+        } else {
+            let dummy = sandbox_dir.join(&filename);
+            volume::create_sparse_placeholder(&dummy, vol_bytes)
+                .map_err(|err| ApiError::bad_request(format!("volume slot {idx}: {err}")))?;
+            dummy
+        };
+        fs::set_permissions(&host_vol, fs::Permissions::from_mode(0o600))
+            .map_err(|err| ApiError::bad_request(err.to_string()))?;
+        chown(
+            &host_vol,
+            Some(Uid::from_raw(VM_UID)),
+            Some(Gid::from_raw(VM_GID)),
+        )
+        .map_err(|err| ApiError::bad_request(format!("chown volume: {err}")))?;
+        fs::hard_link(&host_vol, &jail_vol)
+            .map_err(|err| ApiError::bad_request(format!("volume link: {err}")))?;
+    }
+
     let console = sandbox_dir.join("console.log");
     let _ = OpenOptions::new()
         .create(true)
@@ -444,30 +620,39 @@ fn launch(
         mem_mib: mem,
         disable_swap: jail::swap_file_exists(),
     };
-    jail::spawn(&spec, &console).map_err(|err| ApiError::bad_request(format!("jailer: {err}")))?;
-    let api = jail_root.join("api.sock");
-    wait_for(
-        &api,
-        Duration::from_millis(app.config.limits.agent_ready_timeout_ms),
-    )?;
-    hypervisor::load_snapshot(&api).map_err(|err| ApiError::agent_timeout_msg(err.to_string()))?;
-    let vsock = jail_root.join("vsock.sock");
-    wait_for(
-        &vsock,
-        Duration::from_millis(app.config.limits.agent_ready_timeout_ms),
-    )?;
-    let deadline = Instant::now() + Duration::from_millis(app.config.limits.agent_ready_timeout_ms);
-    loop {
-        match health_once(&vsock) {
-            Ok(true) => return configure_guest_link(&vsock),
-            Ok(false) | Err(_) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                return Err(ApiError::agent_timeout());
+    let mut child = jail::spawn(&spec, &console)
+        .map_err(|err| ApiError::bad_request(format!("jailer: {err}")))?;
+    let ready = (|| -> Result<(), ApiError> {
+        let api = jail_root.join("api.sock");
+        wait_for(
+            &api,
+            Duration::from_millis(app.config.limits.agent_ready_timeout_ms),
+        )?;
+        hypervisor::load_snapshot(&api)
+            .map_err(|err| ApiError::agent_timeout_msg(err.to_string()))?;
+        let vsock = jail_root.join("vsock.sock");
+        wait_for(
+            &vsock,
+            Duration::from_millis(app.config.limits.agent_ready_timeout_ms),
+        )?;
+        let deadline =
+            Instant::now() + Duration::from_millis(app.config.limits.agent_ready_timeout_ms);
+        loop {
+            match health_once(&vsock) {
+                Ok(true) => return configure_guest_link(&vsock),
+                Ok(false) | Err(_) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                _ => return Err(ApiError::agent_timeout()),
             }
         }
+    })();
+    if let Err(err) = ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
     }
+    Ok((child, attached))
 }
 
 fn hardlink_readonly(src: &Path, dst: &Path) -> Result<(), ApiError> {
@@ -491,7 +676,8 @@ fn wait_for(path: &Path, limit: Duration) -> Result<(), ApiError> {
 fn health_once(vsock: &Path) -> io::Result<bool> {
     let mut stream = connect_guest(vsock)?;
     writeln!(stream, "{}", serde_json::json!({"id":"1","op":"health"}))?;
-    let line = read_line(&mut stream)?;
+    let mut reader = BufReader::new(stream);
+    let line = read_line_limited(&mut reader, MAX_AGENT_LINE)?;
     let value: serde_json::Value = serde_json::from_str(&line)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     Ok(value.get("docker").and_then(|v| v.as_bool()) == Some(true))
@@ -503,7 +689,7 @@ pub fn connect_guest(vsock: &Path) -> io::Result<UnixStream> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(b"CONNECT 52\n")?;
     stream.flush()?;
-    let line = read_line(&mut stream)?;
+    let line = read_handshake_line(&mut stream)?;
     if line.starts_with("OK ") {
         Ok(stream)
     } else {
@@ -514,13 +700,20 @@ pub fn connect_guest(vsock: &Path) -> io::Result<UnixStream> {
     }
 }
 
-fn read_line(reader: &mut impl Read) -> io::Result<String> {
-    let mut buf = Vec::new();
+fn read_handshake_line(reader: &mut impl Read) -> io::Result<String> {
+    // Handshake is tiny ("OK <port>\n"); read exact bytes without buffering past '\n'.
+    let mut buf = Vec::with_capacity(32);
     let mut byte = [0u8; 1];
     loop {
         let n = reader.read(&mut byte)?;
         if n == 0 || byte[0] == b'\n' {
             break;
+        }
+        if buf.len() >= 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vsock handshake too long",
+            ));
         }
         buf.push(byte[0]);
     }
@@ -571,118 +764,50 @@ fn normalize_persists(
     Ok(out)
 }
 
-fn ensure_volumes_free(app: &App, specs: &[crate::volume::Persist]) -> Result<(), ApiError> {
-    let live = app.sandboxes.lock().expect("sandboxes");
-    for spec in specs {
-        let taken = live.values().any(|sandbox| {
-            sandbox
-                .meta
-                .persists
-                .iter()
-                .any(|have| have.name == spec.name)
-        });
-        if taken {
-            return Err(ApiError::bad_request(format!(
-                "volume {} is in use",
-                spec.name
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn restore_persists(
-    state_dir: &Path,
-    vsock: &Path,
-    specs: &[crate::volume::Persist],
-) -> Result<(), ApiError> {
-    for spec in specs {
-        let stored = crate::volume::dir(state_dir, &spec.name);
-        if !stored.is_dir() {
-            continue;
-        }
-        let archive = std::env::temp_dir().join(format!("arena-volume-{}.tar", spec.name));
-        crate::volume::pack(&stored, &archive)
-            .map_err(|err| ApiError::bad_request(format!("pack volume {}: {err}", spec.name)))?;
-        let len = fs::metadata(&archive)
-            .map(|meta| meta.len())
-            .map_err(|err| ApiError::bad_request(err.to_string()))?;
-        if len > crate::volume::MAX_BYTES {
-            let _ = fs::remove_file(&archive);
-            return Err(ApiError::bad_request(format!(
-                "volume {} is larger than {} bytes",
-                spec.name,
-                crate::volume::MAX_BYTES
-            )));
-        }
-        let bytes = fs::read(&archive).map_err(|err| ApiError::bad_request(err.to_string()))?;
-        let _ = fs::remove_file(&archive);
-        if bytes.len() as u64 > crate::volume::MAX_BYTES {
-            return Err(ApiError::bad_request(format!(
-                "volume {} is larger than {} bytes",
-                spec.name,
-                crate::volume::MAX_BYTES
-            )));
-        }
-        let guest_tar = crate::volume::archive_in_guest(&spec.name, &spec.guest_path);
-        write_guest_bytes(vsock, &guest_tar, &bytes)?;
+fn mount_persists(vsock: &Path, attached: &[AttachedVolume]) -> Result<(), ApiError> {
+    for vol in attached {
+        let dev = volume::guest_device(vol.slot);
         guest_exec(
             vsock,
-            "vol-restore",
+            "vol-mount",
             vec![
                 "/bin/bash".into(),
                 "-c".into(),
-                "set -eu; path=$1; archive=$2; rm -rf \"$path\"; mkdir -p \"$path\"; tar -C \"$path\" -xf \"$archive\"; rm -f \"$archive\"".into(),
-                "restore".into(),
-                spec.guest_path.clone(),
-                guest_tar,
+                volume::mount_script(vol.fresh).into(),
+                "mount".into(),
+                dev,
+                vol.spec.guest_path.clone(),
             ],
-            180,
+            60,
         )?;
     }
     Ok(())
 }
 
-fn save_persists(
-    state_dir: &Path,
-    vsock: &Path,
-    specs: &[crate::volume::Persist],
-) -> Result<(), ApiError> {
+fn unmount_persists(vsock: &Path, specs: &[Persist]) -> Result<(), ApiError> {
+    let mut first_err: Option<ApiError> = None;
     for spec in specs {
-        let guest_tar = crate::volume::archive_in_guest(&spec.name, &spec.guest_path);
-        guest_exec(
+        if let Err(err) = guest_exec(
             vsock,
-            "vol-save",
+            "vol-umount",
             vec![
                 "/bin/bash".into(),
                 "-c".into(),
-                "set -eu; path=$1; archive=$2; mkdir -p \"$(dirname \"$archive\")\"; mkdir -p \"$path\"; tar -C \"$path\" -cf \"$archive\" .".into(),
-                "save".into(),
+                volume::unmount_script().into(),
+                "umount".into(),
                 spec.guest_path.clone(),
-                guest_tar.clone(),
             ],
-            180,
-        )?;
-        let bytes = read_guest_bytes(vsock, &guest_tar, crate::volume::MAX_BYTES)?;
-        let _ = guest_exec(
-            vsock,
-            "vol-rm",
-            vec!["/bin/rm".into(), "-f".into(), guest_tar],
-            30,
-        );
-        let archive = std::env::temp_dir().join(format!(
-            "arena-volume-{}-{}.tar",
-            spec.name,
-            std::process::id()
-        ));
-        fs::write(&archive, &bytes).map_err(|err| ApiError::bad_request(err.to_string()))?;
-        let dest = crate::volume::dir(state_dir, &spec.name);
-        let replaced = crate::volume::replace(&archive, &dest);
-        let _ = fs::remove_file(&archive);
-        replaced
-            .map_err(|err| ApiError::bad_request(format!("save volume {}: {err}", spec.name)))?;
+            15,
+        ) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
     }
-    Ok(())
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn guest_exec(vsock: &Path, id: &str, cmd: Vec<String>, timeout_s: u64) -> Result<(), ApiError> {
@@ -693,10 +818,12 @@ fn guest_exec(vsock: &Path, id: &str, cmd: Vec<String>, timeout_s: u64) -> Resul
         env: BTreeMap::new(),
         timeout_s,
     };
-    let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
+    let guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
     let _ = guest.set_read_timeout(Some(Duration::from_secs(timeout_s.saturating_add(5))));
+    let mut reader = BufReader::new(guest);
     loop {
-        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+        let line = read_line_limited(&mut reader, MAX_AGENT_LINE)
+            .map_err(|_| ApiError::agent_timeout())?;
         if line.is_empty() {
             return Err(ApiError::agent_timeout());
         }
@@ -720,98 +847,15 @@ fn guest_exec(vsock: &Path, id: &str, cmd: Vec<String>, timeout_s: u64) -> Resul
     }
 }
 
-fn write_guest_bytes(vsock: &Path, path: &str, bytes: &[u8]) -> Result<(), ApiError> {
-    let mut offset = 0usize;
-    loop {
-        let end = (offset + crate::MAX_CHUNK as usize).min(bytes.len());
-        let chunk = &bytes[offset..end];
-        let request = GuestRequest::WriteFile {
-            id: format!("vol-w-{offset}"),
-            path: path.to_string(),
-            size: chunk.len() as u64,
-            mode: 0o600,
-            offset: offset as u64,
-            sha256: crate::protocol::sha256_hex(chunk),
-        };
-        let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
-        let _ = guest.set_write_timeout(Some(Duration::from_secs(120)));
-        let _ = guest.set_read_timeout(Some(Duration::from_secs(120)));
-        guest
-            .write_all(chunk)
-            .map_err(|_| ApiError::agent_timeout())?;
-        guest.flush().map_err(|_| ApiError::agent_timeout())?;
-        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
-        let value: serde_json::Value =
-            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
-        if value.get("type").and_then(|kind| kind.as_str()) == Some("error") {
-            return Err(ApiError::bad_request(
-                value["message"].as_str().unwrap_or("guest write failed"),
-            ));
-        }
-        offset = end;
-        if offset >= bytes.len() {
-            return Ok(());
-        }
-    }
-}
-
-fn read_guest_bytes(vsock: &Path, path: &str, cap: u64) -> Result<Vec<u8>, ApiError> {
-    let mut out = Vec::new();
-    let mut offset = 0u64;
-    loop {
-        let request = GuestRequest::ReadFile {
-            id: format!("vol-r-{offset}"),
-            path: path.to_string(),
-            offset,
-            max: crate::MAX_CHUNK,
-        };
-        let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
-        let _ = guest.set_read_timeout(Some(Duration::from_secs(120)));
-        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
-        let value: serde_json::Value =
-            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
-        if value.get("type").and_then(|kind| kind.as_str()) == Some("error") {
-            return Err(ApiError::bad_request(
-                value["message"].as_str().unwrap_or("guest read failed"),
-            ));
-        }
-        let size = value.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-        let sha = value
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mut chunk = vec![0; size as usize];
-        if size > 0 {
-            guest
-                .read_exact(&mut chunk)
-                .map_err(|_| ApiError::agent_timeout())?;
-        }
-        if crate::protocol::sha256_hex(&chunk) != sha {
-            return Err(ApiError::checksum_mismatch());
-        }
-        if out.len() as u64 + size > cap {
-            return Err(ApiError::bad_request(format!(
-                "persistent directory is larger than {cap} bytes"
-            )));
-        }
-        out.extend_from_slice(&chunk);
-        offset += size;
-        if value.get("eof").and_then(|v| v.as_bool()).unwrap_or(true) {
-            return Ok(out);
-        }
-    }
-}
-
 pub fn destroy(app: &App, id: &str) -> Result<Destroyed, ApiError> {
-    let sandbox = {
-        let map = app.sandboxes.lock().expect("sandboxes");
-        match map.get(id) {
-            Some(sandbox) => Sandbox {
-                meta: sandbox.meta.clone(),
-                busy: sandbox.busy,
-            },
-            None => {
+    let meta = {
+        let mut map = lock_sandboxes(app);
+        match map.get_mut(id) {
+            Some(sandbox) if sandbox.state == SandboxState::Running => {
+                sandbox.state = SandboxState::Destroying;
+                sandbox.meta.clone()
+            }
+            _ => {
                 return Ok(Destroyed {
                     existed: false,
                     persist_error: None,
@@ -819,21 +863,24 @@ pub fn destroy(app: &App, id: &str) -> Result<Destroyed, ApiError> {
             }
         }
     };
-    let persist_error = save_persists(
-        &app.config.paths.state_dir,
-        &vsock_sock(&app.config.paths.state_dir, id),
-        &sandbox.meta.persists,
-    )
-    .err()
-    .map(|err| err.message);
-    let removed = app.sandboxes.lock().expect("sandboxes").remove(id);
-    if removed.is_none() {
-        return Ok(Destroyed {
-            existed: false,
-            persist_error,
-        });
-    }
-    let slot = netns::slot(sandbox.meta.slot);
+    let persist_error = if meta.persists.is_empty() {
+        None
+    } else {
+        unmount_persists(&vsock_sock(&app.config.paths.state_dir, id), &meta.persists)
+            .err()
+            .map(|err| err.message)
+    };
+    let (child, forward_children) = {
+        let mut map = lock_sandboxes(app);
+        match map.get_mut(id) {
+            Some(sandbox) => (
+                sandbox.child.take(),
+                std::mem::take(&mut sandbox.forward_children),
+            ),
+            None => (None, Vec::new()),
+        }
+    };
+    let slot = netns::slot(meta.slot);
     let sandbox_dir = app.config.paths.state_dir.join("sandboxes").join(id);
     let jail_root = app
         .config
@@ -842,36 +889,51 @@ pub fn destroy(app: &App, id: &str) -> Result<Destroyed, ApiError> {
         .join("jails/firecracker")
         .join(id)
         .join("root");
-    teardown(
+    let torn = teardown(
         app,
         id,
         slot,
         &sandbox_dir,
         &jail_root,
-        Some(sandbox.meta.pid),
-    )?;
+        child,
+        forward_children,
+        Some(meta.pid),
+    );
+    let running_count = {
+        let mut map = lock_sandboxes(app);
+        map.remove(id);
+        map.values()
+            .filter(|s| s.state == SandboxState::Running)
+            .count() as u64
+    };
+    torn?;
     app.metrics.remove_rootfs(id);
-    app.metrics
-        .set_sandboxes(app.sandboxes.lock().expect("sandboxes").len() as u64);
+    app.metrics.set_sandboxes(running_count);
     Ok(Destroyed {
         existed: true,
         persist_error,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn teardown(
     _app: &App,
     id: &str,
     slot: Slot,
     sandbox_dir: &Path,
     jail_root: &Path,
+    mut child: Option<Child>,
+    mut forward_children: Vec<Child>,
     pid: Option<u32>,
 ) -> Result<(), ApiError> {
-    let cgroup = PathBuf::from(format!(
-        "/sys/fs/cgroup/system.slice/arenad.service/{id}/cgroup.kill"
-    ));
-    if cgroup.is_file() {
-        let _ = fs::write(&cgroup, "1\n");
+    for fwd in &mut forward_children {
+        let _ = fwd.kill();
+        let _ = fwd.wait();
+    }
+    let cgroup_dir = PathBuf::from(format!("/sys/fs/cgroup/system.slice/arenad.service/{id}"));
+    let cgroup_kill = cgroup_dir.join("cgroup.kill");
+    if cgroup_kill.is_file() {
+        let _ = fs::write(&cgroup_kill, "1\n");
     } else if let Some(pid) = pid {
         if pid > 0 {
             let _ = nix::sys::signal::kill(
@@ -880,14 +942,36 @@ fn teardown(
             );
         }
     }
-    if let Some(pid) = pid {
-        if pid > 0 {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(5) {
-                if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err() {
-                    break;
+    if let Some(ref mut proc_child) = child {
+        let _ = proc_child.kill();
+        let start = Instant::now();
+        loop {
+            match proc_child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if start.elapsed() >= Duration::from_secs(5) => break,
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+    if cgroup_dir.is_dir() {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if fs::remove_dir(&cgroup_dir).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    } else if child.is_none() {
+        if let Some(pid) = pid {
+            if pid > 0 {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(5) {
+                    if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err()
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
-                thread::sleep(Duration::from_millis(20));
             }
         }
     }
@@ -898,73 +982,21 @@ fn teardown(
 }
 
 fn configure_guest_link(vsock: &Path) -> Result<(), ApiError> {
-    let request = GuestRequest::Exec {
-        id: "link-up".into(),
-        cmd: vec!["/bin/sh".into(), "-c".into(), netns::guest_link_script()],
-        cwd: "/".into(),
-        env: BTreeMap::new(),
-        timeout_s: 30,
-    };
-    let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
-    let _ = guest.set_read_timeout(Some(Duration::from_secs(30)));
-    loop {
-        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
-        if line.is_empty() {
-            return Err(ApiError::agent_timeout());
-        }
-        let value: serde_json::Value =
-            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
-        match value.get("type").and_then(|kind| kind.as_str()) {
-            Some("exit") => {
-                let code = value.get("code").and_then(|v| v.as_i64()).unwrap_or(1);
-                if code != 0 {
-                    return Err(ApiError::bad_request(format!("guest link exited {code}")));
-                }
-                return Ok(());
-            }
-            Some("error") => {
-                return Err(ApiError::bad_request(
-                    value["message"].as_str().unwrap_or("guest link failed"),
-                ));
-            }
-            _ => {}
-        }
-    }
+    guest_exec(
+        vsock,
+        "link-up",
+        vec!["/bin/sh".into(), "-c".into(), netns::guest_link_script()],
+        30,
+    )
 }
 
 fn guest_mkdir(vsock: &Path, dir: &str) -> Result<(), ApiError> {
-    let request = GuestRequest::Exec {
-        id: "img-mkdir".into(),
-        cmd: vec!["/bin/mkdir".into(), "-p".into(), dir.to_string()],
-        cwd: "/".into(),
-        env: BTreeMap::new(),
-        timeout_s: 30,
-    };
-    let mut guest = guest_call(vsock, &request).map_err(|_| ApiError::agent_timeout())?;
-    let _ = guest.set_read_timeout(Some(Duration::from_secs(30)));
-    loop {
-        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
-        if line.is_empty() {
-            return Err(ApiError::agent_timeout());
-        }
-        let value: serde_json::Value =
-            serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
-        match value.get("type").and_then(|kind| kind.as_str()) {
-            Some("exit") => {
-                let code = value.get("code").and_then(|v| v.as_i64()).unwrap_or(1);
-                if code != 0 {
-                    return Err(ApiError::bad_request(format!("mkdir {dir} exited {code}")));
-                }
-                return Ok(());
-            }
-            Some("error") => {
-                return Err(ApiError::bad_request(
-                    value["message"].as_str().unwrap_or("mkdir failed"),
-                ));
-            }
-            _ => {}
-        }
-    }
+    guest_exec(
+        vsock,
+        "img-mkdir",
+        vec!["/bin/mkdir".into(), "-p".into(), dir.to_string()],
+        30,
+    )
 }
 
 fn install_context(vsock: &Path, files: &[crate::image::ContextFile]) -> Result<(), ApiError> {
@@ -991,7 +1023,9 @@ fn install_context(vsock: &Path, files: &[crate::image::ContextFile]) -> Result<
             .write_all(&file.bytes)
             .map_err(|_| ApiError::agent_timeout())?;
         guest.flush().map_err(|_| ApiError::agent_timeout())?;
-        let line = read_line(&mut guest).map_err(|_| ApiError::agent_timeout())?;
+        let mut reader = BufReader::new(guest);
+        let line = read_line_limited(&mut reader, MAX_AGENT_LINE)
+            .map_err(|_| ApiError::agent_timeout())?;
         let value: serde_json::Value =
             serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
         if value.get("type").and_then(|kind| kind.as_str()) == Some("error") {
@@ -1139,6 +1173,8 @@ mod tests {
                 vcpu: 2,
                 rootfs_bytes: 17_179_869_184,
                 images: vec!["postgres:16".into()],
+                volume_slots: volume::DEFAULT_SLOTS,
+                volume_bytes: volume::DEFAULT_BYTES,
             },
         }
     }

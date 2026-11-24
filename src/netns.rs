@@ -14,12 +14,14 @@ pub struct Slot {
 }
 
 pub fn slot(index: u16) -> Slot {
-    let host_octet = 4 * index + 1;
-    let ns_octet = 4 * index + 2;
+    let offset = u32::from(index) * 4;
+    let third = ((offset / 256) & 0xff) as u8;
+    let host_octet = ((offset % 256) + 1) as u8;
+    let ns_octet = ((offset % 256) + 2) as u8;
     Slot {
         index,
-        host_addr: Ipv4Addr::new(10, 200, 0, host_octet as u8),
-        ns_addr: Ipv4Addr::new(10, 200, 0, ns_octet as u8),
+        host_addr: Ipv4Addr::new(10, 200, third, host_octet),
+        ns_addr: Ipv4Addr::new(10, 200, third, ns_octet),
         host_if: format!("vh{index}"),
         ns_if: format!("vg{index}"),
     }

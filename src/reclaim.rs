@@ -87,8 +87,7 @@ fn kill_forward_helpers() -> io::Result<()> {
             continue;
         }
         let cmdline = fs::read(ent.path().join("cmdline")).unwrap_or_default();
-        let text = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        if text.contains("arenad") && text.split_whitespace().any(|arg| arg == "fwd") {
+        if cmdline_matches_forward(&cmdline) {
             if let Ok(pid) = name.parse::<i32>() {
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid),
@@ -120,8 +119,15 @@ fn delete_netns() -> io::Result<()> {
 }
 
 pub fn cmdline_matches_forward(cmdline: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(cmdline).replace('\0', " ");
-    text.contains("arenad") && text.split_whitespace().any(|arg| arg == "fwd")
+    let mut parts = cmdline
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part));
+    let Some(argv0) = parts.next() else {
+        return false;
+    };
+    let is_arenad = argv0 == "arenad" || argv0.ends_with("/arenad");
+    is_arenad && parts.next().as_deref() == Some("fwd")
 }
 
 #[cfg(test)]
@@ -132,6 +138,8 @@ mod tests {
     fn forward_cmdline() {
         let raw = b"arenad\0fwd\0--netns\0/run/netns/sb-1\0";
         assert!(cmdline_matches_forward(raw));
+        assert!(cmdline_matches_forward(b"/usr/local/bin/arenad\0fwd\0"));
         assert!(!cmdline_matches_forward(b"arenad\0reclaim\0"));
+        assert!(!cmdline_matches_forward(b"grep\0arenad\0fwd\0"));
     }
 }

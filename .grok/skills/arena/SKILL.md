@@ -29,9 +29,11 @@ A restored snapshot keeps that template's vCPU and memory. Leave `--mem` and `--
 
 ## Persistent directory
 
-`--persist NAME:DIR` may be repeated. Destroy, including TTL expiry, tars that guest directory to `{state_dir}/volumes/NAME` and the next create with the same NAME copies it back. The cap is 1 GiB. The sample `state_dir` is `/var/lib/arena`. The first create leaves the image directory as it is when that host directory does not exist yet.
+`--persist NAME:DIR` may be repeated (up to the template's `volume_slots`, default 4). Each volume is a sparse ext4 `virtio-blk` image at `{state_dir}/volumes/NAME.ext4` (4 GiB default) hardlinked into the jail as `/vol0.ext4`..`/vol3.ext4` and mounted inside the guest at `DIR` (`/dev/vdb`..`/dev/vde`). The host never mounts or extracts the filesystem.
 
-This is a copy at those two points. A restored snapshot cannot gain a disk. A crash before a successful save keeps the previous host copy. A failed save still destroys the sandbox, and the CLI prints `arena: persistent directory was not saved:`. Destroy deletes the sandbox rootfs. The volume directory stays.
+The first create formats `{state_dir}/volumes/NAME.ext4` and seeds it from the image directory before mounting. Writes persist live to the ext4 image and survive crashes via ext4 journaling. Destroy (including TTL expiry and graceful `arenad` stop) syncs and unmounts `DIR`, deletes the sandbox rootfs, and keeps `{state_dir}/volumes/NAME.ext4`.
+
+Templates built before ext4 volume support (`volume_slots = 0`) still boot without `--persist`; rebuild them with `template-build volume-drives` + `template-build publish --volume-slots 4` to enable `--persist`.
 
 ## Guest network
 
