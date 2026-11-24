@@ -44,6 +44,7 @@ pub mod reclaim;
 pub mod regallow;
 #[cfg(target_os = "linux")]
 pub mod runtime;
+pub mod skill;
 #[cfg(target_os = "linux")]
 pub mod template;
 pub mod tls;

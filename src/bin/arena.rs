@@ -49,6 +49,7 @@ fn main() {
         "ps" | "list" => ps(&endpoint, &ui),
         "shell" => shell(&endpoint, &ui, rest),
         "ctx" => ctx(&ui, config_path.as_deref(), rest),
+        "skill" => skill_cmd(rest),
         "registry" => registry(rest),
         "tls" => tls_cmd(rest),
         _ => {
@@ -112,7 +113,7 @@ fn parse_global(args: &[String]) -> Result<(Endpoint, Option<PathBuf>, Vec<Strin
     }
     if matches!(
         rest.first().map(String::as_str),
-        Some("ctx" | "tls" | "registry")
+        Some("ctx" | "skill" | "tls" | "registry")
     ) {
         return Ok((
             Endpoint::Unix(PathBuf::from("/run/arena/api.sock")),
@@ -136,7 +137,7 @@ fn parse_global(args: &[String]) -> Result<(Endpoint, Option<PathBuf>, Vec<Strin
 
 const COMMANDS: &[&str] = &[
     "create", "ps", "list", "shell", "exec", "write", "read", "forward", "destroy", "image", "ctx",
-    "registry", "tls",
+    "skill", "registry", "tls",
 ];
 
 fn usage() {
@@ -154,6 +155,9 @@ usage:
   arena [FLAGS] [HOST] destroy NAME
   arena [FLAGS] [HOST] image build NAME[:TAG] --from TEMPLATE@VERSION [--context DIR]
   arena ctx [NAME]
+  arena skill install [--target all|agents|claude|codex|grok] [--dir DIR]
+  arena skill uninstall [--target all|agents|claude|codex|grok] [--dir DIR]
+  arena skill show
   arena registry allow REPO [--state-dir DIR]
   arena tls init --dir DIR --san HOST [--san HOST]
 
@@ -167,6 +171,112 @@ With no HOST, arena uses that default, or the only host in ~/.arena/config.
   --tls-ca CA --tls-cert CERT --tls-key KEY [--tls-name NAME]
 Host blocks use the same shape as ssh config. The first matching value wins."
     );
+}
+
+fn skill_cmd(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        usage();
+        return 2;
+    };
+    let rest = &args[1..];
+    match sub {
+        "show" => {
+            if !rest.is_empty() {
+                eprintln!("arena: skill show takes no arguments");
+                return 2;
+            }
+            print!("{}", arena::skill::SKILL_MD);
+            0
+        }
+        "install" | "uninstall" => {
+            let mut targets = Vec::new();
+            let mut dirs = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target" => {
+                        i += 1;
+                        let Some(raw) = rest.get(i) else {
+                            eprintln!("arena: --target needs a value");
+                            return 2;
+                        };
+                        match arena::skill::Target::parse(raw) {
+                            Ok(parsed) => {
+                                for target in parsed {
+                                    if !targets.contains(&target) {
+                                        targets.push(target);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("arena: {err}");
+                                return 2;
+                            }
+                        }
+                    }
+                    "--dir" => {
+                        i += 1;
+                        let Some(raw) = rest.get(i) else {
+                            eprintln!("arena: --dir needs a value");
+                            return 2;
+                        };
+                        dirs.push(PathBuf::from(raw));
+                    }
+                    other => {
+                        eprintln!("arena: unknown argument {other}");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            let mut skill_dirs: Vec<PathBuf> = dirs
+                .into_iter()
+                .map(|dir| dir.join(arena::skill::SKILL_NAME))
+                .collect();
+            if targets.is_empty() && skill_dirs.is_empty() {
+                let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+                    eprintln!("arena: HOME is not set; pass --dir DIR");
+                    return 1;
+                };
+                for target in arena::skill::detect_targets(&home) {
+                    skill_dirs.push(target.skill_dir(&home));
+                }
+            } else if !targets.is_empty() {
+                let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+                    eprintln!("arena: HOME is not set; pass --dir DIR");
+                    return 1;
+                };
+                for target in targets {
+                    skill_dirs.push(target.skill_dir(&home));
+                }
+            }
+            for dir in skill_dirs {
+                if sub == "install" {
+                    match arena::skill::install_to(&dir) {
+                        Ok(path) => println!("installed {}", path.display()),
+                        Err(err) => {
+                            eprintln!("arena: installing {}: {err}", dir.display());
+                            return 1;
+                        }
+                    }
+                } else {
+                    match arena::skill::uninstall_from(&dir) {
+                        Ok(true) => println!("removed {}", dir.display()),
+                        Ok(false) => println!("not installed: {}", dir.display()),
+                        Err(err) => {
+                            eprintln!("arena: removing {}: {err}", dir.display());
+                            return 1;
+                        }
+                    }
+                }
+            }
+            0
+        }
+        _ => {
+            usage();
+            2
+        }
+    }
 }
 
 fn tls_cmd(args: &[String]) -> i32 {

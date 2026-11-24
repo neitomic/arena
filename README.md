@@ -101,6 +101,24 @@ arena image build myapp:feature-auth --from base@1.1.0 --context .
 arena create --image myapp:feature-auth --name auth-test --ttl 600
 ```
 
+### 5. Install the Agent Skill
+
+The operator skill ([`skills/arena/SKILL.md`](skills/arena/SKILL.md)) is embedded in the `arena` binary so coding agents (Claude Code, Codex, Grok, Antigravity, etc.) can learn how to operate Arena immediately after install:
+
+```bash
+# Auto-detect installed agent directories (~/.agents, ~/.claude, ~/.codex, ~/.grok)
+arena skill install
+
+# Or target specific agents / all of them / a custom skills directory
+arena skill install --target all
+arena skill install --target claude --target codex
+arena skill install --dir /path/to/skills
+
+# Inspect or remove the skill
+arena skill show
+arena skill uninstall --target all
+```
+
 ## Documentation
 
 - [Architecture & Security Model](docs/architecture.md) — isolation layers, networking, sparse ext4 volumes, snapshot lifecycle, and trust boundaries.
