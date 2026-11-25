@@ -45,6 +45,16 @@ pub struct Paths {
     pub state_dir: PathBuf,
     #[serde(default = "default_sock")]
     pub api_sock: PathBuf,
+    #[serde(default)]
+    pub registry_allowlist: Option<PathBuf>,
+}
+
+impl Paths {
+    pub fn registry_allowlist_path(&self) -> PathBuf {
+        self.registry_allowlist
+            .clone()
+            .unwrap_or_else(|| self.state_dir.join("registry/allowlist"))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +130,7 @@ impl Default for Paths {
         Self {
             state_dir: default_state(),
             api_sock: default_sock(),
+            registry_allowlist: None,
         }
     }
 }

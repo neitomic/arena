@@ -64,7 +64,7 @@ pub fn decide(method: &str, path: &str, allow: &BTreeSet<String>, readonly: bool
     }
 }
 
-/// `/v2/<name>/manifests/<ref>` and `/v2/<name>/blobs/<digest>`.
+/// `/v2/<name>/manifests/<ref>`, `/v2/<name>/blobs/<digest>`, and `/v2/<name>/tags/list`.
 pub fn repository(path: &str) -> Option<String> {
     if path.contains("..")
         || path.contains("//")
@@ -75,6 +75,12 @@ pub fn repository(path: &str) -> Option<String> {
         return None;
     }
     let rest = path.strip_prefix("/v2/")?;
+    if let Some(name) = rest.strip_suffix("/tags/list") {
+        if valid_repo_name(name) {
+            return Some(name.to_string());
+        }
+        return None;
+    }
     for marker in ["/manifests/", "/blobs/"] {
         if let Some(idx) = rest.rfind(marker) {
             let name = &rest[..idx];
@@ -87,7 +93,7 @@ pub fn repository(path: &str) -> Option<String> {
     None
 }
 
-fn valid_repo_name(name: &str) -> bool {
+pub fn valid_repo_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 {
         return false;
     }

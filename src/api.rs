@@ -12,35 +12,50 @@ use serde_json::{Value, json};
 
 use crate::MAX_CHUNK;
 use crate::auth::{self, Cred};
+use crate::build;
 use crate::error::ApiError;
 use crate::forward;
 use crate::http_codec::{self, Chunked, Request, Response};
+use crate::image;
 use crate::protocol::{self, GuestRequest};
 use crate::quota::QuotaState;
+use crate::regallow;
 use crate::runtime::{self, App, Meta, Sandbox, SandboxState};
+use crate::template;
+use crate::tunnel::TunnelStream;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
     Create,
     List,
+    ListTemplates,
+    ListImages,
     PublishImage,
+    ListAllowlist,
+    AllowRepo,
+    RemoveRepo,
     Exec { id: String },
     PutFile { id: String },
     GetFile { id: String },
     Forward { id: String },
+    Unforward { id: String, guest_port: u16 },
+    Tunnel { id: String },
+    Extend { id: String },
     Delete { id: String },
 }
 
 pub fn route(method: &str, path: &str) -> Option<Route> {
     let method = method.to_ascii_uppercase();
-    if method == "POST" && path == "/v1/sandboxes" {
-        return Some(Route::Create);
-    }
-    if method == "GET" && path == "/v1/sandboxes" {
-        return Some(Route::List);
-    }
-    if method == "POST" && path == "/v1/images" {
-        return Some(Route::PublishImage);
+    match (method.as_str(), path) {
+        ("POST", "/v1/sandboxes") => return Some(Route::Create),
+        ("GET", "/v1/sandboxes") => return Some(Route::List),
+        ("GET", "/v1/templates") => return Some(Route::ListTemplates),
+        ("GET", "/v1/images") => return Some(Route::ListImages),
+        ("POST", "/v1/images") => return Some(Route::PublishImage),
+        ("GET", "/v1/registry/allowlist") => return Some(Route::ListAllowlist),
+        ("POST", "/v1/registry/allowlist") => return Some(Route::AllowRepo),
+        ("DELETE", "/v1/registry/allowlist") => return Some(Route::RemoveRepo),
+        _ => {}
     }
     let rest = path.strip_prefix("/v1/sandboxes/")?;
     let (id, action) = match rest.split_once('/') {
@@ -55,6 +70,16 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("PUT", Some("files")) => Some(Route::PutFile { id: id.to_string() }),
         ("GET", Some("files")) => Some(Route::GetFile { id: id.to_string() }),
         ("POST", Some("forward")) => Some(Route::Forward { id: id.to_string() }),
+        ("DELETE", Some(rest)) if rest.starts_with("forward/") => {
+            let port_str = rest.strip_prefix("forward/")?;
+            let guest_port = port_str.parse::<u16>().ok().filter(|p| *p != 0)?;
+            Some(Route::Unforward {
+                id: id.to_string(),
+                guest_port,
+            })
+        }
+        ("POST", Some("tunnel")) => Some(Route::Tunnel { id: id.to_string() }),
+        ("POST", Some("extend")) => Some(Route::Extend { id: id.to_string() }),
         ("DELETE", None) => Some(Route::Delete { id: id.to_string() }),
         _ => None,
     }
@@ -101,11 +126,11 @@ pub fn serve_one(app: &Arc<App>, mut stream: UnixStream) -> io::Result<()> {
     serve_io(app, &mut stream, AuthMode::Unix(cred))
 }
 
-pub fn serve_tls<S: Read + Write>(app: &Arc<App>, stream: &mut S) -> io::Result<()> {
+pub fn serve_tls<S: TunnelStream>(app: &Arc<App>, stream: &mut S) -> io::Result<()> {
     serve_io(app, stream, AuthMode::Mtls)
 }
 
-fn serve_io<S: Read + Write>(app: &Arc<App>, stream: &mut S, mode: AuthMode) -> io::Result<()> {
+fn serve_io<S: TunnelStream>(app: &Arc<App>, stream: &mut S, mode: AuthMode) -> io::Result<()> {
     let mut reader = BufReader::new(&mut *stream);
     let req = match http_codec::read_request_limited(&mut reader, MAX_CHUNK as usize) {
         Ok(req) => req,
@@ -120,11 +145,12 @@ fn serve_io<S: Read + Write>(app: &Arc<App>, stream: &mut S, mode: AuthMode) -> 
             return write_error(stream, &ApiError::bad_request(err.to_string()));
         }
     };
+    let trailing = reader.buffer().to_vec();
     drop(reader);
     if let Err(err) = authorize(app, mode) {
         return write_error(stream, &err);
     }
-    match dispatch(app, &req, stream) {
+    match dispatch(app, &req, stream, &trailing) {
         Ok(()) => Ok(()),
         Err(err) => write_error(stream, &err),
     }
@@ -138,20 +164,118 @@ fn authorize(app: &App, mode: AuthMode) -> Result<(), ApiError> {
     }
 }
 
-fn dispatch(app: &Arc<App>, req: &Request, stream: &mut impl Write) -> Result<(), ApiError> {
+fn dispatch<S: TunnelStream>(
+    app: &Arc<App>,
+    req: &Request,
+    stream: &mut S,
+    trailing: &[u8],
+) -> Result<(), ApiError> {
     let Some(route) = route(&req.method, &req.path) else {
         return Err(ApiError::bad_request("unknown route"));
     };
     match route {
         Route::Create => create(app, req, stream),
         Route::List => list(app, stream),
+        Route::ListTemplates => list_templates(app, stream),
+        Route::ListImages => list_images(app, stream),
         Route::PublishImage => publish_image(app, req, stream),
+        Route::ListAllowlist => list_allowlist(app, stream),
+        Route::AllowRepo => allow_repo(app, req, stream),
+        Route::RemoveRepo => remove_repo(app, req, stream),
         Route::Exec { id } => exec(app, &id, req, stream),
         Route::PutFile { id } => put_file(app, &id, req, stream),
         Route::GetFile { id } => get_file(app, &id, req, stream),
         Route::Forward { id } => forward_port(app, &id, req, stream),
+        Route::Unforward { id, guest_port } => unforward_port(app, &id, guest_port, stream),
+        Route::Tunnel { id } => tunnel(app, &id, req, stream, trailing),
+        Route::Extend { id } => extend(app, &id, req, stream),
         Route::Delete { id } => delete(app, &id, stream),
     }
+}
+
+fn list_templates(app: &App, stream: &mut impl Write) -> Result<(), ApiError> {
+    let catalog = template::load_catalog(&app.config.paths.state_dir.join("templates"))?;
+    let rows: Vec<template::Manifest> = catalog
+        .into_values()
+        .flatten()
+        .map(|published| published.manifest)
+        .collect();
+    let body = serde_json::to_string(&rows).expect("templates list");
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn list_images(app: &App, stream: &mut impl Write) -> Result<(), ApiError> {
+    let catalog = image::load_catalog(&app.config.paths.state_dir.join("images"))?;
+    let rows: Vec<image::ImageManifest> = catalog
+        .into_values()
+        .flatten()
+        .map(|published| published.manifest)
+        .collect();
+    let body = serde_json::to_string(&rows).expect("images list");
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn list_allowlist(app: &App, stream: &mut impl Write) -> Result<(), ApiError> {
+    let path = app.config.paths.registry_allowlist_path();
+    let repos: Vec<String> = regallow::load_allowlist(&path).into_iter().collect();
+    let body = json!({ "allowlist": repos }).to_string();
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct RepoBody {
+    repo: String,
+}
+
+fn allow_repo(app: &App, req: &Request, stream: &mut impl Write) -> Result<(), ApiError> {
+    let body: RepoBody = serde_json::from_slice(&req.body)
+        .map_err(|err| ApiError::bad_request(format!("json: {err}")))?;
+    let normalized = template::hub_repository(body.repo.trim());
+    if !regallow::valid_repo_name(&normalized) {
+        return Err(ApiError::bad_request(format!(
+            "invalid repository name: {}",
+            body.repo
+        )));
+    }
+    let path = app.config.paths.registry_allowlist_path();
+    build::append_allowlist(&path, std::slice::from_ref(&normalized))
+        .map_err(|err| ApiError::bad_request(format!("allowlist: {err}")))?;
+    let repos: Vec<String> = regallow::load_allowlist(&path).into_iter().collect();
+    let body = json!({ "repo": normalized, "allowlist": repos }).to_string();
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn remove_repo(app: &App, req: &Request, stream: &mut impl Write) -> Result<(), ApiError> {
+    let raw = match req.query_value("repo") {
+        Some(repo) => repo.to_string(),
+        None => {
+            let body: RepoBody = serde_json::from_slice(&req.body)
+                .map_err(|err| ApiError::bad_request(format!("missing repo ({err})")))?;
+            body.repo
+        }
+    };
+    let normalized = template::hub_repository(raw.trim());
+    if !regallow::valid_repo_name(&normalized) {
+        return Err(ApiError::bad_request(format!(
+            "invalid repository name: {raw}"
+        )));
+    }
+    let path = app.config.paths.registry_allowlist_path();
+    let removed = build::remove_allowlist(&path, &normalized)
+        .map_err(|err| ApiError::bad_request(format!("allowlist: {err}")))?;
+    let repos: Vec<String> = regallow::load_allowlist(&path).into_iter().collect();
+    let body = json!({ "repo": normalized, "removed": removed, "allowlist": repos }).to_string();
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
 }
 
 fn list(app: &App, stream: &mut impl Write) -> Result<(), ApiError> {
@@ -464,6 +588,87 @@ struct ForwardBody {
     guest_port: u16,
 }
 
+#[derive(Debug, Deserialize)]
+struct ExtendBody {
+    ttl_s: u64,
+}
+
+fn extend(app: &App, id: &str, req: &Request, stream: &mut impl Write) -> Result<(), ApiError> {
+    let meta = require_live(app, id)?;
+    let body: ExtendBody = serde_json::from_slice(&req.body)
+        .map_err(|err| ApiError::bad_request(format!("json: {err}")))?;
+    let expires_at = runtime::extend_ttl(app, id, body.ttl_s)?;
+    log_meta(&meta, json!({"extended_expires_at": expires_at}));
+    let body = json!({
+        "sandbox_id": id,
+        "expires_at": expires_at,
+    })
+    .to_string();
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn tunnel<S: TunnelStream>(
+    app: &App,
+    id: &str,
+    req: &Request,
+    stream: &mut S,
+    trailing: &[u8],
+) -> Result<(), ApiError> {
+    let meta = require_live(app, id)?;
+    let port = req
+        .query_value("port")
+        .ok_or_else(|| ApiError::bad_request("missing port"))?
+        .parse::<u16>()
+        .map_err(|_| ApiError::bad_request("bad port"))?;
+    if port == 0 {
+        return Err(ApiError::bad_request("port is 0"));
+    }
+    let request = GuestRequest::Dial {
+        id: "1".into(),
+        port,
+    };
+    let guest = runtime::guest_call(
+        &runtime::vsock_sock(&app.config.paths.state_dir, id),
+        &request,
+    )
+    .map_err(|_| ApiError::agent_timeout())?;
+    let _ = guest.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(guest);
+    let line = runtime::read_line_limited(&mut reader, runtime::MAX_AGENT_LINE)
+        .map_err(|_| ApiError::agent_timeout())?;
+    if line.is_empty() {
+        return Err(ApiError::agent_timeout());
+    }
+    let value: Value =
+        serde_json::from_str(&line).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    match value.get("type").and_then(|t| t.as_str()) {
+        Some("connected") => {}
+        Some("error") => {
+            return Err(ApiError::guest_port_closed_msg(
+                value["message"]
+                    .as_str()
+                    .unwrap_or("guest port unreachable"),
+            ));
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unexpected guest dial event {other:?}"
+            )));
+        }
+    }
+    let guest_trailing = reader.buffer().to_vec();
+    let mut guest = reader.into_inner();
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+        .and_then(|()| stream.flush())
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    log_meta(&meta, json!({"tunnel_port": port}));
+    let _ = crate::tunnel::pump(stream, &mut guest, trailing, &guest_trailing);
+    Ok(())
+}
+
 fn forward_port(
     app: &App,
     id: &str,
@@ -475,6 +680,17 @@ fn forward_port(
         .map_err(|err| ApiError::bad_request(format!("json: {err}")))?;
     if body.guest_port == 0 {
         return Err(ApiError::bad_request("guest_port is 0"));
+    }
+    if let Some(existing_host_port) = existing_forward(app, id, body.guest_port) {
+        let body = json!({
+            "host_bind": "127.0.0.1",
+            "host_port": existing_host_port,
+            "guest_port": body.guest_port,
+        })
+        .to_string();
+        return Response::json(200, body)
+            .write_to(stream)
+            .map_err(|err| ApiError::bad_request(err.to_string()));
     }
     let (host_port, child) = forward::publish(id, body.guest_port).map_err(map_forward_err)?;
     record_forward(app, id, body.guest_port, host_port, child)?;
@@ -491,6 +707,96 @@ fn forward_port(
     Response::json(200, body)
         .write_to(stream)
         .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn unforward_port(
+    app: &App,
+    id: &str,
+    guest_port: u16,
+    stream: &mut impl Write,
+) -> Result<(), ApiError> {
+    let _meta = require_live(app, id)?;
+    let (removed, mut children, meta_to_write) = {
+        let mut map = runtime::lock_sandboxes(app);
+        let Some(sandbox) = map.get_mut(id).filter(|s| s.state == SandboxState::Running) else {
+            return Err(ApiError::unknown_sandbox());
+        };
+        let before = sandbox.meta.forwards.len();
+        sandbox.meta.forwards.retain(|f| f.guest_port != guest_port);
+        let removed = sandbox.meta.forwards.len() != before;
+        let mut kept = Vec::new();
+        let mut killed = Vec::new();
+        for (port, child) in std::mem::take(&mut sandbox.forward_children) {
+            if port == guest_port {
+                killed.push(child);
+            } else {
+                kept.push((port, child));
+            }
+        }
+        sandbox.forward_children = kept;
+        let meta = if removed {
+            Some(sandbox.meta.clone())
+        } else {
+            None
+        };
+        (removed, killed, meta)
+    };
+    for child in &mut children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Some(meta) = meta_to_write {
+        write_sandbox_meta(app, id, &meta);
+    }
+    let body = json!({
+        "removed": removed,
+        "guest_port": guest_port,
+    })
+    .to_string();
+    Response::json(200, body)
+        .write_to(stream)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
+fn existing_forward(app: &App, id: &str, guest_port: u16) -> Option<u16> {
+    let mut map = runtime::lock_sandboxes(app);
+    let sandbox = map
+        .get_mut(id)
+        .filter(|s| s.state == SandboxState::Running)?;
+    // Prune exited forward helpers first.
+    let mut dead_ports = Vec::new();
+    sandbox.forward_children.retain_mut(|(port, child)| {
+        let alive = matches!(child.try_wait(), Ok(None));
+        if !alive {
+            dead_ports.push(*port);
+        }
+        alive
+    });
+    if !dead_ports.is_empty() {
+        sandbox
+            .meta
+            .forwards
+            .retain(|f| !dead_ports.contains(&f.guest_port));
+    }
+    sandbox
+        .meta
+        .forwards
+        .iter()
+        .find(|f| f.guest_port == guest_port)
+        .map(|f| f.host_port)
+}
+
+fn write_sandbox_meta(app: &App, id: &str, meta: &Meta) {
+    let path = app
+        .config
+        .paths
+        .state_dir
+        .join("sandboxes")
+        .join(id)
+        .join("meta.json");
+    if let Ok(bytes) = serde_json::to_vec_pretty(meta) {
+        let _ = fs::write(path, bytes);
+    }
 }
 
 fn delete(app: &App, id: &str, stream: &mut impl Write) -> Result<(), ApiError> {
@@ -532,19 +838,10 @@ fn record_forward(
         guest_port,
         host_port,
     });
-    sandbox.forward_children.push(child);
+    sandbox.forward_children.push((guest_port, child));
     let meta = sandbox.meta.clone();
     drop(map);
-    let path = app
-        .config
-        .paths
-        .state_dir
-        .join("sandboxes")
-        .join(id)
-        .join("meta.json");
-    if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
-        let _ = fs::write(path, bytes);
-    }
+    write_sandbox_meta(app, id, &meta);
     Ok(())
 }
 
@@ -1040,6 +1337,222 @@ Content-Length: 67108865\r\n\
         assert_eq!(resp.status, 404);
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(body["error"]["code"], "unknown_template");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_templates_and_images() {
+        let dir = std::env::temp_dir().join(format!(
+            "arenad-api-catalog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let parent = dir.join("templates/base/1.1.0");
+        fs::create_dir_all(&parent).unwrap();
+        for name in ["vmlinux", "rootfs.ext4", "snapshot", "mem"] {
+            fs::write(parent.join(name), b"x").unwrap();
+        }
+        fs::write(
+            parent.join("manifest.json"),
+            r#"{
+                "schema": 1,
+                "name": "base",
+                "version": "1.1.0",
+                "parent": null,
+                "spec_sha256": "s",
+                "artifact_sha256": "a",
+                "firecracker_version": "v1.12.1",
+                "kernel_build": "fc-6.1-docker1",
+                "kernel_sha256": "k",
+                "agent_version": "0.1.0",
+                "built_at": "2026-11-22T00:00:00Z",
+                "mem_mib": 4096,
+                "vcpu": 2,
+                "rootfs_bytes": 1,
+                "images": [],
+                "volume_slots": 4,
+                "volume_bytes": 4294967296
+            }"#,
+        )
+        .unwrap();
+        let reference = crate::image::parse_ref("app:dev").unwrap();
+        crate::image::publish(
+            &dir,
+            &reference,
+            "base@1.1.0",
+            &[crate::image::ContextFile {
+                path: "README.md".into(),
+                mode: 0o644,
+                bytes: b"hi\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        let app = test_app(&dir);
+        let t_resp = call(&app, &request("GET", "/v1/templates", "", ""));
+        assert_eq!(t_resp.status, 200);
+        let templates: Value = serde_json::from_slice(&t_resp.body).unwrap();
+        assert_eq!(templates.as_array().unwrap().len(), 1);
+        assert_eq!(templates[0]["name"], "base");
+        assert_eq!(templates[0]["volume_slots"], 4);
+
+        let i_resp = call(&app, &request("GET", "/v1/images", "", ""));
+        assert_eq!(i_resp.status, 200);
+        let images: Value = serde_json::from_slice(&i_resp.body).unwrap();
+        assert_eq!(images.as_array().unwrap().len(), 1);
+        assert_eq!(images[0]["name"], "app");
+        assert_eq!(images[0]["tag"], "dev");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_allowlist_crud() {
+        let dir = std::env::temp_dir().join(format!(
+            "arenad-api-allow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+
+        let r0 = call(&app, &request("GET", "/v1/registry/allowlist", "", ""));
+        assert_eq!(r0.status, 200);
+        let v0: Value = serde_json::from_slice(&r0.body).unwrap();
+        assert_eq!(v0["allowlist"].as_array().unwrap().len(), 0);
+
+        let r1 = call(
+            &app,
+            &request(
+                "POST",
+                "/v1/registry/allowlist",
+                "",
+                r#"{"repo":"postgres:16"}"#,
+            ),
+        );
+        assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.body));
+        let v1: Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(v1["repo"], "library/postgres");
+        assert_eq!(v1["allowlist"], json!(["library/postgres"]));
+
+        let bad = call(
+            &app,
+            &request(
+                "POST",
+                "/v1/registry/allowlist",
+                "",
+                r#"{"repo":"../escape"}"#,
+            ),
+        );
+        assert_eq!(bad.status, 400);
+
+        let r2 = call(
+            &app,
+            &request("DELETE", "/v1/registry/allowlist?repo=postgres", "", ""),
+        );
+        assert_eq!(r2.status, 200);
+        let v2: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(v2["removed"], true);
+        assert_eq!(v2["allowlist"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extend_sandbox_updates_expiry() {
+        let dir = std::env::temp_dir().join(format!(
+            "arenad-api-ext-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sandboxes/sb-ext")).unwrap();
+        let app = test_app(&dir);
+        insert_sandbox(&app, meta("sb-ext", "2099-01-01T00:00:00Z"));
+        let resp = call(
+            &app,
+            &request(
+                "POST",
+                "/v1/sandboxes/sb-ext/extend",
+                "",
+                r#"{"ttl_s":3600}"#,
+            ),
+        );
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["sandbox_id"], "sb-ext");
+        assert_ne!(body["expires_at"], "2099-01-01T00:00:00Z");
+        let bad = call(
+            &app,
+            &request(
+                "POST",
+                "/v1/sandboxes/sb-ext/extend",
+                "",
+                r#"{"ttl_s":999999}"#,
+            ),
+        );
+        assert_eq!(bad.status, 400);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tunnel_relays_to_guest_loopback() {
+        let dir = std::env::temp_dir().join(format!(
+            "arenad-api-tun-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let id = "sb-tun";
+        insert_sandbox(&app, meta(id, "2099-01-01T00:00:00Z"));
+        spawn_vsock(&runtime::vsock_sock(&dir, id));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let echo = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 5];
+            conn.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"hello");
+            conn.write_all(b"world").unwrap();
+        });
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let app2 = Arc::clone(&app);
+        let srv = thread::spawn(move || {
+            let _ = serve_one(&app2, server);
+        });
+        let raw = request(
+            "POST",
+            &format!("/v1/sandboxes/{id}/tunnel?port={port}"),
+            "",
+            "",
+        );
+        client.write_all(raw.as_bytes()).unwrap();
+        let mut reader = BufReader::new(client);
+        let head = http_codec::read_response_head(&mut reader).unwrap();
+        assert_eq!(head.status, 200);
+        let mut client = reader.into_inner();
+        client.write_all(b"hello").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"world");
+        echo.join().unwrap();
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

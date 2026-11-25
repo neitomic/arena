@@ -22,9 +22,9 @@ A minimal, dependency-light Firecracker microVM sandbox broker and CLI written i
 
 | Binary | Platform | Role |
 |---|---|---|
-| `arena` | macOS / Linux | Client CLI (`create`, `ps`, `shell`, `exec`, `write`, `read`, `forward`, `destroy`, `image`, `ctx`, `tls`, `registry`) |
-| `arenad` | Linux | Host sandbox broker, HTTP/mTLS API server, TTL/quota reaper, Prometheus metrics (`127.0.0.1:9099`), `fwd` helper & `reclaim` |
-| `arena-agent` | Linux (guest) | In-guest vsock server (port 52) handling `health`, streaming `exec`, `write_file`, and `read_file` |
+| `arena` | macOS / Linux | Client CLI (`create`, `ps`, `templates`, `images`, `shell`, `exec`, `write`, `read`, `forward`, `extend`, `destroy`, `image`, `registry`, `ctx`, `skill`, `tls`, `--help`) |
+| `arenad` | Linux | Host sandbox broker, HTTP/mTLS API server, TCP tunnel & `fwd` helper, TTL/quota reaper, Prometheus metrics (`127.0.0.1:9099`), `reclaim` |
+| `arena-agent` | Linux (guest) | In-guest vsock server (port 52) handling `health`, streaming `exec`, `write_file`, `read_file`, and loopback/eth0 TCP `dial` |
 | `regallow` | Linux | Pull-through Docker registry allowlist proxy (`172.16.0.1:5000` → `127.0.0.1:5001`) |
 | `template-build` | Linux | Renders guest config trees, generates volume drive definitions, and atomically publishes immutable templates |
 | `arena-gc` | Linux | Daily garbage collector for registry cache, language caches, old templates, and stale sandbox directories |
@@ -62,8 +62,10 @@ arena ctx -          # switch to previous host
 ### 3. Run Sandboxes
 
 ```bash
-# List running sandboxes
+# List running sandboxes, published templates, and project images
 arena ps
+arena templates
+arena images
 
 # Create a sandbox from the latest stable version of a template
 arena create --template base --name demo --ttl 600
@@ -72,6 +74,9 @@ arena create --template base --name demo --ttl 600
 arena create --template base --version 1.1.0 --name dev --ttl 1800 \
   --persist work:/work \
   --persist cache:/root/.cache
+
+# Extend a running sandbox's TTL
+arena extend dev 3600
 
 # Open an interactive raw terminal (Ctrl-C goes to guest; exit or Ctrl-D leaves)
 arena shell dev
@@ -83,8 +88,13 @@ arena exec dev --cwd /work -- sh -c 'lsblk && docker info --format "{{.ServerVer
 arena write dev /work/app.py ./app.py
 arena read dev /work/app.py > ./app.out.py
 
-# Expose a guest TCP port on host 127.0.0.1
-arena forward dev 8080
+# Tunnel a guest TCP port (127.0.0.1 or eth0) directly to your local machine over mTLS
+arena forward dev 14081:4081
+
+# Manage the Docker Hub pull-through allowlist remotely
+arena registry list
+arena registry allow postgres redis
+arena registry remove redis
 
 # Destroy (cleanly unmounts persistent volumes, keeps {state_dir}/volumes/NAME.ext4)
 arena destroy dev

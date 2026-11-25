@@ -48,6 +48,7 @@ pub mod skill;
 #[cfg(target_os = "linux")]
 pub mod template;
 pub mod tls;
+pub mod tunnel;
 pub mod volume;
 
 pub const AGENT_VERSION: &str = "0.1.0";

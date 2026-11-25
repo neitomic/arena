@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -58,7 +58,17 @@ pub fn guest_files(spec: &TemplateSpec) -> BTreeMap<String, String> {
         "etc/systemd/system/arena-agent.service".into(),
         agent_unit(),
     );
+    files.insert(
+        "etc/systemd/system/docker.service.d/http-proxy.conf".into(),
+        docker_proxy_dropin(&spec.proxy.apt),
+    );
     files
+}
+
+fn docker_proxy_dropin(proxy: &str) -> String {
+    format!(
+        "[Service]\nEnvironment=\"HTTP_PROXY={proxy}\"\nEnvironment=\"HTTPS_PROXY={proxy}\"\nEnvironment=\"NO_PROXY=localhost,127.0.0.1,10.0.0.1,10.0.0.2,172.17.0.0/16\"\n"
+    )
 }
 
 pub fn render_tree(spec: &TemplateSpec, dest: &Path) -> io::Result<()> {
@@ -287,22 +297,61 @@ fn load_parent_spec(state: &Path, name: &str, version: &str) -> Result<TemplateS
 }
 
 pub fn append_allowlist(path: &Path, images: &[String]) -> io::Result<()> {
+    let mut existing = regallow::load_allowlist(path);
+    let mut changed = false;
+    for image in images {
+        let repo = hub_repository(image);
+        if !regallow::valid_repo_name(&repo) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid repository name: {repo}"),
+            ));
+        }
+        if existing.insert(repo) {
+            changed = true;
+        }
+    }
+    if changed || !path.exists() {
+        write_allowlist(path, &existing)?;
+    }
+    Ok(())
+}
+
+pub fn remove_allowlist(path: &Path, image: &str) -> io::Result<bool> {
+    let repo = hub_repository(image);
+    if !regallow::valid_repo_name(&repo) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid repository name: {repo}"),
+        ));
+    }
+    let mut existing = regallow::load_allowlist(path);
+    let removed = existing.remove(&repo);
+    if removed {
+        write_allowlist(path, &existing)?;
+    }
+    Ok(removed)
+}
+
+fn write_allowlist(path: &Path, repos: &BTreeSet<String>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut existing = regallow::load_allowlist(path);
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    use std::io::Write;
-    for image in images {
-        let repo = hub_repository(image);
-        if existing.insert(repo.clone()) {
-            writeln!(file, "{repo}")?;
-        }
+    let mut body = String::new();
+    for repo in repos {
+        body.push_str(repo);
+        body.push('\n');
     }
-    Ok(())
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)
 }
 
 fn copy_file(from: &Path, to: &Path) -> Result<(), ApiError> {
@@ -554,6 +603,10 @@ mod tests {
         assert_eq!(
             files["etc/systemd/network/10-eth0.network"],
             include_str!("../guest/rootfs/eth0.network")
+        );
+        assert_eq!(
+            files["etc/systemd/system/docker.service.d/http-proxy.conf"],
+            include_str!("../guest/rootfs/docker-http-proxy.conf")
         );
         assert_eq!(
             files[".cargo/config.toml"],

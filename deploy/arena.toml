@@ -11,6 +11,8 @@ rootfs_quota_bytes = 12884901888
 [paths]
 state_dir = "/var/lib/arena"
 api_sock = "/run/arena/api.sock"
+# Optional override if arenad-regallow reads an allowlist outside state_dir:
+# registry_allowlist = "/var/lib/arena/registry/allowlist"
 
 [auth]
 allowed_gids = ["arena-agents"]

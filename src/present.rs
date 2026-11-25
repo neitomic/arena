@@ -23,6 +23,131 @@ pub struct Row {
     pub vcpu: u32,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TemplateRow {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub vcpu: u32,
+    #[serde(default)]
+    pub mem_mib: u32,
+    #[serde(default)]
+    pub volume_slots: u8,
+    #[serde(default)]
+    pub volume_bytes: u64,
+    #[serde(default)]
+    pub built_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ImageRow {
+    pub name: String,
+    pub tag: String,
+    #[serde(default)]
+    pub parent: String,
+    #[serde(default)]
+    pub built_at: String,
+}
+
+pub fn parse_port_spec(spec: &str) -> Result<(u16, u16), String> {
+    if let Some((local_raw, guest_raw)) = spec.split_once(':') {
+        let local = local_raw
+            .parse::<u16>()
+            .map_err(|_| format!("bad local port {local_raw:?}"))?;
+        let guest = guest_raw
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| format!("bad guest port {guest_raw:?}"))?;
+        Ok((local, guest))
+    } else {
+        let guest = spec
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| format!("bad guest port {spec:?}"))?;
+        Ok((guest, guest))
+    }
+}
+
+pub fn parse_templates(body: &str) -> Result<Vec<TemplateRow>, String> {
+    serde_json::from_str(body).map_err(|err| format!("template list: {err}"))
+}
+
+pub fn parse_images(body: &str) -> Result<Vec<ImageRow>, String> {
+    serde_json::from_str(body).map_err(|err| format!("image list: {err}"))
+}
+
+pub fn format_templates(rows: &[TemplateRow]) -> String {
+    if rows.is_empty() {
+        return "no templates\n".into();
+    }
+    let headers = ["TEMPLATE", "VCPU", "MEM", "VOLUMES", "BUILT"];
+    let cells: Vec<[String; 5]> = rows
+        .iter()
+        .map(|row| {
+            let volumes = if row.volume_slots == 0 {
+                "-".into()
+            } else if row.volume_bytes >= 1024 * 1024 * 1024
+                && row.volume_bytes % (1024 * 1024 * 1024) == 0
+            {
+                format!(
+                    "{}x{}GiB",
+                    row.volume_slots,
+                    row.volume_bytes / (1024 * 1024 * 1024)
+                )
+            } else {
+                format!("{}x{}B", row.volume_slots, row.volume_bytes)
+            };
+            [
+                format!("{}@{}", row.name, row.version),
+                row.vcpu.to_string(),
+                format!("{}MiB", row.mem_mib),
+                volumes,
+                row.built_at.clone(),
+            ]
+        })
+        .collect();
+    format_table(&headers, &cells)
+}
+
+pub fn format_images(rows: &[ImageRow]) -> String {
+    if rows.is_empty() {
+        return "no images\n".into();
+    }
+    let headers = ["IMAGE", "PARENT", "BUILT"];
+    let cells: Vec<[String; 3]> = rows
+        .iter()
+        .map(|row| {
+            [
+                format!("{}:{}", row.name, row.tag),
+                row.parent.clone(),
+                row.built_at.clone(),
+            ]
+        })
+        .collect();
+    format_table(&headers, &cells)
+}
+
+fn format_table<const N: usize>(headers: &[&str; N], cells: &[[String; N]]) -> String {
+    let mut widths = [0usize; N];
+    for (idx, header) in headers.iter().enumerate() {
+        widths[idx] = header.len();
+    }
+    for row in cells {
+        for (idx, cell) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(cell.len());
+        }
+    }
+    let mut out = String::new();
+    let header_cells: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
+    push_row(&mut out, &header_cells, &widths);
+    for row in cells {
+        push_row(&mut out, row, &widths);
+    }
+    out
+}
+
 pub fn validate_name(name: &str) -> Result<(), String> {
     let ok = (1..=64).contains(&name.len())
         && name
@@ -337,5 +462,32 @@ mod tests {
         assert_eq!(shell_term(""), "xterm-256color");
         assert_eq!(shell_term("bad term"), "xterm-256color");
         assert_eq!(shell_term("$(reboot)"), "xterm-256color");
+        assert_eq!(parse_port_spec("4081").unwrap(), (4081, 4081));
+        assert_eq!(parse_port_spec("8080:4081").unwrap(), (8080, 4081));
+        assert_eq!(parse_port_spec("0:4081").unwrap(), (0, 4081));
+        assert!(parse_port_spec("0").is_err());
+        assert!(parse_port_spec("8080:0").is_err());
+        assert!(parse_port_spec("abc").is_err());
+        let tmpls = format_templates(&[TemplateRow {
+            name: "base".into(),
+            version: "1.1.0".into(),
+            vcpu: 2,
+            mem_mib: 4096,
+            volume_slots: 4,
+            volume_bytes: 4 * 1024 * 1024 * 1024,
+            built_at: "2026-11-25T00:00:00Z".into(),
+        }]);
+        assert!(tmpls.contains("base@1.1.0"));
+        assert!(tmpls.contains("4x4GiB"));
+        assert_eq!(format_templates(&[]), "no templates\n");
+        let imgs = format_images(&[ImageRow {
+            name: "app".into(),
+            tag: "dev".into(),
+            parent: "base@1.1.0".into(),
+            built_at: "2026-11-25T00:00:00Z".into(),
+        }]);
+        assert!(imgs.contains("app:dev"));
+        assert!(imgs.contains("base@1.1.0"));
+        assert_eq!(format_images(&[]), "no images\n");
     }
 }

@@ -46,6 +46,8 @@ pub enum GuestRequest {
         #[serde(default = "default_max")]
         max: u64,
     },
+    #[serde(rename = "dial")]
+    Dial { id: String, port: u16 },
 }
 
 fn default_cwd() -> String {
@@ -91,6 +93,9 @@ pub enum GuestEvent {
         eof: bool,
         sha256: String,
     },
+    Connected {
+        id: String,
+    },
     Error {
         id: String,
         message: String,
@@ -125,6 +130,7 @@ impl GuestEvent {
                 "eof": eof,
                 "sha256": sha256
             }),
+            Self::Connected { id } => json!({"id": id, "type": "connected"}),
             Self::Error { id, message } => json!({"id": id, "type": "error", "message": message}),
         };
         value.to_string()

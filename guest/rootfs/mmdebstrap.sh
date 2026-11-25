@@ -34,11 +34,13 @@ install -D -m 0644 "$root/environment" "$out/etc/environment"
 install -D -m 0644 "$root/cargo-config.toml" "$out/.cargo/config.toml"
 install -D -m 0644 "$root/cargo-config.toml" "$out/root/.cargo/config.toml"
 install -D -m 0644 "$root/arena-agent.service" "$out/etc/systemd/system/arena-agent.service"
+install -D -m 0644 "$root/docker-http-proxy.conf" "$out/etc/systemd/system/docker.service.d/http-proxy.conf"
 rm -f "$out/etc/cargo/config.toml"
 if [ -f "$agent" ]; then
   install -D -m 0755 "$agent" "$out/usr/local/bin/arena-agent"
 fi
 ln -sf /dev/null "$out/etc/systemd/system/systemd-timesyncd.service"
+ln -sf /dev/null "$out/etc/systemd/system/systemd-networkd-wait-online.service"
 chroot "$out" systemctl enable systemd-networkd arena-agent docker || true
 mkdir -p "$out/work" "$out/run/secrets"
 chmod 0700 "$out/run/secrets"

@@ -27,20 +27,30 @@ Output is plain text by default; add `--json` to print raw API JSON. If running 
 ## Common Commands
 
 ```bash
+arena --help
 arena ps
+arena templates
+arena images
 arena create --template base --name NAME --ttl 300 --persist work:/work
+arena extend NAME 3600
 arena shell NAME
 arena exec NAME --cwd /work -- CMD...
 arena write NAME /work/file.txt ./local.txt
 arena read NAME /work/file.txt > ./out.txt
-arena forward NAME 8080
+arena forward NAME 8080                # binds 127.0.0.1:8080 locally -> guest:8080
+arena forward NAME 14081:4081          # binds 127.0.0.1:14081 locally -> guest:4081
+arena registry list                    # view Docker Hub allowlist on the broker
+arena registry allow postgres redis    # allow Docker Hub repos remotely
+arena registry remove redis
 arena destroy NAME
 ```
 
 - Sandboxes can be addressed by `--name`, full `sb-...` ID, or any unique prefix.
 - `shell` opens a raw interactive terminal (Ctrl-C goes to the guest; `clear`, `top`, `htop` work; leave with `exit` or Ctrl-D).
 - `exec` streams stdout/stderr live. Only one `exec` runs per sandbox at a time (`409 sandbox_busy`).
-- `forward` binds `127.0.0.1:<ephemeral>` on the host and cleans up automatically when the sandbox is destroyed.
+- `forward` binds on **this client machine** (`127.0.0.1` by default, override with `--bind`) and tunnels TCP over mTLS → `arenad` → guest vsock (`arena-agent` dials `127.0.0.1:<port>` first, then `10.0.0.2:<port>`). Stop with Ctrl-C; no stale host-side forwarders are left behind.
+- `extend NAME SEC` resets the sandbox TTL from now (up to `limits.max_ttl_s`).
+- `registry list|allow|remove` talks to `arenad` remotely over mTLS (pass `--state-dir DIR` only when editing the file locally on the Linux host).
 - Restored snapshots keep their template's `vcpu` and `mem_mib`; leave `--mem` and `--vcpu` unset.
 - Use a short `--ttl` for quick checks and destroy test sandboxes when finished. Leave sandboxes you did not create running.
 
@@ -64,8 +74,9 @@ arena create --image myapp:feature --name NAME --ttl 600
 
 ## Guest Network
 
-After snapshot resume, `arenad` configures `eth0` as `10.0.0.2/24` via `10.0.0.1`. Outbound IP traffic is default-deny except DNAT to host caches on `10.0.0.1`:
-- DNS (`:53`), apt proxy (`http://10.0.0.1:3128`), PyPI (`:3141`), npm (`:4873`), Go (`:3000`), crates.io (`:3080`), Docker mirror (`http://10.0.0.1:5000`, filtered by `regallow` allowlist).
+After snapshot resume, `arenad` configures `eth0` as `10.0.0.2/24` via `10.0.0.1`. Outbound IP traffic is default-deny (rejected immediately with TCP RST / ICMP admin-prohibited so disallowed hosts fail fast instead of hanging) except DNAT to host caches on `10.0.0.1`:
+- DNS (`:53`), Squid proxy (`http://10.0.0.1:3128` — allows apt repos, `ghcr.io`, and PyPI), PyPI cache (`:3141`), npm (`:4873`), Go (`:3000`), crates.io (`:3080`), Docker Hub mirror (`http://10.0.0.1:5000`, filtered by `regallow` allowlist).
+- Inside the guest, `dockerd` uses `http://10.0.0.1:5000` for Docker Hub (manage via `arena registry list|allow|remove`) and `http://10.0.0.1:3128` for `ghcr.io` pulls (`NO_PROXY` excludes local & Docker bridge ranges so Compose container-to-container traffic is unaffected).
 
 ## Build & Deploy
 

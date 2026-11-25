@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
@@ -16,6 +17,7 @@ use crate::MAX_CHUNK;
 use crate::protocol::{
     self, GuestEvent, GuestRequest, lexical_write_path, sha256_hex, write_event,
 };
+use crate::tunnel::TunnelStream;
 
 const FLUSH_AT: usize = 16 * 1024;
 const MAX_REQUEST_LINE: usize = 1024 * 1024;
@@ -37,7 +39,7 @@ pub fn docker_info_ok() -> bool {
 
 pub fn handle_conn<S, F>(mut stream: S, docker_ok: F) -> io::Result<()>
 where
-    S: Read + Write,
+    S: TunnelStream,
     F: Fn() -> bool,
 {
     let line = read_line_raw(&mut stream)?;
@@ -93,7 +95,51 @@ where
             offset,
             max,
         } => read_file(&mut stream, &id, &path, offset, max),
+        GuestRequest::Dial { id, port } => run_dial(&mut stream, &id, port),
     }
+}
+
+fn run_dial<S: TunnelStream>(stream: &mut S, id: &str, port: u16) -> io::Result<()> {
+    if port == 0 {
+        return write_event(
+            stream,
+            &GuestEvent::Error {
+                id: id.into(),
+                message: "port is 0".into(),
+            },
+        );
+    }
+    let targets = [
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([10, 0, 0, 2], port)),
+    ];
+    let mut last_err = None;
+    let mut tcp = None;
+    for addr in targets {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+            Ok(conn) => {
+                tcp = Some(conn);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let Some(mut tcp) = tcp else {
+        let detail = last_err
+            .map(|err| err.to_string())
+            .unwrap_or_else(|| "connection refused".into());
+        return write_event(
+            stream,
+            &GuestEvent::Error {
+                id: id.into(),
+                message: format!(
+                    "guest port {port} unreachable on 127.0.0.1 and 10.0.0.2: {detail}"
+                ),
+            },
+        );
+    };
+    write_event(stream, &GuestEvent::Connected { id: id.into() })?;
+    crate::tunnel::pump(stream, &mut tcp, &[], &[])
 }
 
 fn read_line_raw<R: Read>(reader: &mut R) -> io::Result<String> {
@@ -638,5 +684,46 @@ mod tests {
             assert!(!Path::new("/work").exists());
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dial_connects_to_loopback_and_relays() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let echo = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4];
+            conn.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"ping");
+            conn.write_all(b"pong").unwrap();
+        });
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let agent = thread::spawn(move || {
+            let _ = handle_conn(guest, || true);
+        });
+        host.write_all(format!("{{\"id\":\"d\",\"op\":\"dial\",\"port\":{port}}}\n").as_bytes())
+            .unwrap();
+        let line = read_line_raw(&mut host).unwrap();
+        assert!(line.contains("\"type\":\"connected\""), "{line}");
+        host.write_all(b"ping").unwrap();
+        host.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = Vec::new();
+        host.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"pong");
+        echo.join().unwrap();
+        agent.join().unwrap();
+    }
+
+    #[test]
+    fn dial_reports_error_when_port_is_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let out = roundtrip(
+            &format!("{{\"id\":\"d\",\"op\":\"dial\",\"port\":{port}}}\n"),
+            b"",
+        );
+        assert!(out.contains("\"type\":\"error\""), "{out}");
+        assert!(out.contains("127.0.0.1"), "{out}");
     }
 }

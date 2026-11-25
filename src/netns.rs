@@ -56,6 +56,8 @@ pub fn sandbox_nft(slot: &Slot) -> String {
     ct state established,related accept
     iifname "tap0" oifname "{ns_if}" ip daddr 172.16.0.1 tcp dport {{ 53, 5000, 3128, 3141, 4873, 3000, 3080 }} accept
     iifname "tap0" oifname "{ns_if}" ip daddr 172.16.0.1 udp dport 53 accept
+    iifname "tap0" meta l4proto tcp reject with tcp reset
+    iifname "tap0" reject with icmp type admin-prohibited
   }}
   chain output {{
     type filter hook output priority 0; policy drop;
@@ -71,6 +73,7 @@ table ip6 sandbox6 {{
   }}
   chain forward {{
     type filter hook forward priority 0; policy drop;
+    iifname "tap0" reject with icmpv6 type admin-prohibited
   }}
   chain output {{
     type filter hook output priority 0; policy drop;

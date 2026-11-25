@@ -69,6 +69,54 @@ Response (`200 OK`): JSON array of `Meta` objects for all sandboxes in `Running`
 
 ---
 
+### `GET /v1/templates` — List Published Templates
+
+Response (`200 OK`): JSON array of template `Manifest` objects (`name`, `version`, `vcpu`, `mem_mib`, `volume_slots`, `volume_bytes`, `built_at`, etc.).
+
+---
+
+### `GET /v1/images` — List Published Project Images
+
+Response (`200 OK`): JSON array of `ImageManifest` objects (`name`, `tag`, `parent`, `built_at`, etc.).
+
+---
+
+### `GET /v1/registry/allowlist` — List Allowed Docker Hub Repositories
+
+Response (`200 OK`):
+
+```json
+{ "allowlist": ["library/alpine", "library/postgres"] }
+```
+
+### `POST /v1/registry/allowlist` — Allow a Docker Hub Repository
+
+Request JSON: `{"repo": "postgres:16"}` (normalized to `library/postgres`).
+
+Response (`200 OK`): `{"repo": "library/postgres", "allowlist": [...]}`.
+
+### `DELETE /v1/registry/allowlist?repo=<REPO>` — Remove a Docker Hub Repository
+
+Response (`200 OK`): `{"repo": "library/postgres", "removed": true, "allowlist": [...]}`.
+
+---
+
+### `POST /v1/sandboxes/{id}/extend` — Extend Sandbox TTL
+
+Request JSON: `{"ttl_s": 3600}` (`1..=limits.max_ttl_s`).
+
+Response (`200 OK`): `{"sandbox_id": "sb-...", "expires_at": "2026-11-25T16:00:00Z"}`.
+
+---
+
+### `POST /v1/sandboxes/{id}/tunnel?port=<PORT>` — Bidirectional TCP Tunnel to Guest
+
+Opens a vsock `dial` stream to `arena-agent`, which connects to `127.0.0.1:<PORT>` first and falls back to `10.0.0.2:<PORT>`.
+- On failure: returns `502 guest_port_closed` with the exact connection error.
+- On success: responds with `HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n` and then splices raw TCP bytes bidirectionally over the existing mTLS/Unix stream until either side closes. Used by `arena forward`.
+
+---
+
 ### `POST /v1/sandboxes/{id}/exec` — Execute Command (Streaming NDJSON)
 
 Only one `exec` may run per sandbox at a time (`409 sandbox_busy` otherwise).
@@ -137,7 +185,7 @@ Response (`200 OK`):
 { "host_bind": "127.0.0.1", "host_port": 37541, "guest_port": 8080 }
 ```
 
-Returns `502 guest_port_closed` if the guest is not listening on `10.0.0.2:guest_port`. Forwarders are terminated automatically when the sandbox is destroyed.
+Returns `502 guest_port_closed` if the guest is not listening on `10.0.0.2:guest_port`. Repeated calls for the same `guest_port` return the existing active `host_port` instead of spawning duplicate helpers. Use `DELETE /v1/sandboxes/{id}/forward/{guest_port}` to remove a host-side forward early, or `POST /v1/sandboxes/{id}/tunnel?port=<PORT>` (used by `arena forward`) to reach guest `127.0.0.1` from remote clients. Forwarders are terminated automatically when the sandbox is destroyed.
 
 ---
 
@@ -199,3 +247,4 @@ Non-2xx responses return `application/json`:
 - **Exec:** `{"id":"1","op":"exec","cmd":[...],"cwd":"/work","env":{},"timeout_s":60}` → stream of `{"id":"1","type":"stdout"|"stderr","data":"<base64>"}` followed by `{"id":"1","type":"exit","code":0}` (or `{"id":"1","type":"error","message":"..."}`)
 - **WriteFile:** `{"id":"1","op":"write_file","path":"/work/a","size":5,"mode":420,"offset":0,"sha256":"..."}` followed immediately by `size` raw bytes → `{"id":"1","type":"ok","wrote":5}`
 - **ReadFile:** `{"id":"1","op":"read_file","path":"/work/a","offset":0,"max":67108864}` → `{"id":"1","type":"file","size":5,"offset":0,"eof":true,"sha256":"..."}` followed immediately by `size` raw bytes
+- **Dial:** `{"id":"1","op":"dial","port":4081}` → `{"id":"1","type":"connected"}` (followed by raw bidirectional TCP stream to guest `127.0.0.1:4081` or `10.0.0.2:4081`) or `{"id":"1","type":"error","message":"..."}`

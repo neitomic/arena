@@ -1,8 +1,12 @@
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::thread;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -15,6 +19,7 @@ use arena::http_codec::{self, Incoming};
 use arena::present::{self, Row};
 use arena::protocol;
 use arena::tls;
+use arena::tunnel::{self, TunnelStream};
 
 struct Ui {
     json: bool,
@@ -25,6 +30,13 @@ type Endpoint = ClientEndpoint;
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (json, args) = pull_json(&raw);
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "help")
+    ) {
+        print_usage(&mut io::stdout());
+        exit(0);
+    }
     let ui = Ui { json };
     let (endpoint, config_path, args) = match parse_global(&args) {
         Ok(parsed) => parsed,
@@ -38,19 +50,31 @@ fn main() {
         exit(2);
     };
     let rest = &args[1..];
+    if cmd == "help"
+        || cmd == "-h"
+        || cmd == "--help"
+        || matches!(rest.first().map(String::as_str), Some("-h" | "--help"))
+    {
+        print_usage(&mut io::stdout());
+        exit(0);
+    }
     let code = match cmd.as_str() {
         "create" => create(&endpoint, &ui, rest),
+        "templates" => templates_list(&endpoint, &ui),
+        "template" => template_cmd(&endpoint, &ui, rest),
+        "images" => images_list(&endpoint, &ui),
         "image" => image_cmd(&endpoint, &ui, rest),
         "exec" => exec(&endpoint, &ui, rest),
         "write" => write_cmd(&endpoint, &ui, rest),
         "read" => read_cmd(&endpoint, &ui, rest),
         "forward" => forward(&endpoint, &ui, rest),
+        "extend" => extend_cmd(&endpoint, &ui, rest),
         "destroy" => destroy(&endpoint, &ui, rest),
         "ps" | "list" => ps(&endpoint, &ui),
         "shell" => shell(&endpoint, &ui, rest),
         "ctx" => ctx(&ui, config_path.as_deref(), rest),
         "skill" => skill_cmd(rest),
-        "registry" => registry(rest),
+        "registry" => registry(&endpoint, &ui, rest),
         "tls" => tls_cmd(rest),
         _ => {
             usage();
@@ -85,6 +109,13 @@ fn parse_global(args: &[String]) -> Result<(Endpoint, Option<PathBuf>, Vec<Strin
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if arg == "-h" || arg == "--help" {
+            return Ok((
+                Endpoint::Unix(PathBuf::from("/run/arena/api.sock")),
+                config,
+                vec!["help".into()],
+            ));
+        }
         if !arg.starts_with("--") {
             break;
         }
@@ -111,10 +142,15 @@ fn parse_global(args: &[String]) -> Result<(Endpoint, Option<PathBuf>, Vec<Strin
         }
         flags.host = Some(destination);
     }
-    if matches!(
-        rest.first().map(String::as_str),
-        Some("ctx" | "skill" | "tls" | "registry")
-    ) {
+    let local_registry = rest.first().map(String::as_str) == Some("registry")
+        && rest.iter().any(|arg| arg == "--state-dir");
+    if local_registry
+        || matches!(
+            rest.first().map(String::as_str),
+            Some("ctx" | "skill" | "tls" | "help" | "-h" | "--help")
+        )
+        || matches!(rest.get(1).map(String::as_str), Some("-h" | "--help"))
+    {
         return Ok((
             Endpoint::Unix(PathBuf::from("/run/arena/api.sock")),
             config,
@@ -136,35 +172,65 @@ fn parse_global(args: &[String]) -> Result<(Endpoint, Option<PathBuf>, Vec<Strin
 }
 
 const COMMANDS: &[&str] = &[
-    "create", "ps", "list", "shell", "exec", "write", "read", "forward", "destroy", "image", "ctx",
-    "skill", "registry", "tls",
+    "create",
+    "ps",
+    "list",
+    "templates",
+    "template",
+    "images",
+    "image",
+    "shell",
+    "exec",
+    "write",
+    "read",
+    "forward",
+    "extend",
+    "destroy",
+    "ctx",
+    "skill",
+    "registry",
+    "tls",
+    "help",
 ];
 
 fn usage() {
-    eprintln!(
+    print_usage(&mut io::stderr());
+}
+
+fn print_usage(out: &mut impl Write) {
+    let _ = writeln!(
+        out,
         "\
 usage:
   arena [FLAGS] [HOST] create --template NAME [--version V] [--name NAME] [--ttl SEC] [--persist NAME:DIR]
   arena [FLAGS] [HOST] create --image NAME[:TAG] [--name NAME] [--ttl SEC] [--persist NAME:DIR]
   arena [FLAGS] [HOST] ps
+  arena [FLAGS] [HOST] templates
+  arena [FLAGS] [HOST] images
   arena [FLAGS] [HOST] shell [NAME]
   arena [FLAGS] [HOST] exec NAME [--cwd PATH] [--timeout SEC] -- CMD...
   arena [FLAGS] [HOST] write NAME GUEST_PATH LOCAL_FILE
   arena [FLAGS] [HOST] read NAME GUEST_PATH
-  arena [FLAGS] [HOST] forward NAME GUEST_PORT
+  arena [FLAGS] [HOST] forward NAME [LOCAL_PORT:]GUEST_PORT [--bind ADDR]
+  arena [FLAGS] [HOST] extend NAME [--ttl] SEC
   arena [FLAGS] [HOST] destroy NAME
+  arena [FLAGS] [HOST] image ls|list
   arena [FLAGS] [HOST] image build NAME[:TAG] --from TEMPLATE@VERSION [--context DIR]
+  arena [FLAGS] [HOST] registry list|ls
+  arena [FLAGS] [HOST] registry allow REPO [REPO...] [--state-dir DIR]
+  arena [FLAGS] [HOST] registry remove|rm REPO [REPO...] [--state-dir DIR]
   arena ctx [NAME]
   arena skill install [--target all|agents|antigravity|claude|codex|grok] [--dir DIR]
   arena skill uninstall [--target all|agents|antigravity|claude|codex|grok] [--dir DIR]
   arena skill show
-  arena registry allow REPO [--state-dir DIR]
   arena tls init --dir DIR --san HOST [--san HOST]
+  arena --help | help
 
 NAME is a sandbox name, the long id, or a unique prefix of either.
 Output is text. --json prints the API JSON instead.
 arena ctx NAME sets the default host, like kubectx. arena ctx - switches back.
 shell is a terminal, so clear, top, and htop can use it. Ctrl-C goes to the guest.
+forward binds on this machine and tunnels to the guest (127.0.0.1 and eth0) over mTLS.
 --persist NAME:DIR attaches a persistent ext4 volume image at DIR. Repeat the flag for another directory.
 With no HOST, arena uses that default, or the only host in ~/.arena/config.
   --config FILE   --host NAME|HOST:PORT   --sock PATH
@@ -336,12 +402,83 @@ fn tls_cmd(args: &[String]) -> i32 {
     }
 }
 
-fn image_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
-    if args.first().map(String::as_str) != Some("build") {
-        usage();
-        return 2;
+fn template_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        None | Some("ls" | "list") => templates_list(endpoint, ui),
+        _ => {
+            usage();
+            2
+        }
     }
-    image_build(endpoint, ui, &args[1..])
+}
+
+fn templates_list(endpoint: &Endpoint, ui: &Ui) -> i32 {
+    let resp = match exchange(endpoint, "GET", "/v1/templates", &[], b"") {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 1;
+        }
+    };
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
+        return 1;
+    }
+    let raw = String::from_utf8_lossy(&resp.body);
+    if ui.json {
+        println!("{raw}");
+        return 0;
+    }
+    match present::parse_templates(&raw) {
+        Ok(rows) => {
+            print!("{}", present::format_templates(&rows));
+            0
+        }
+        Err(err) => {
+            eprintln!("arena: {err}");
+            1
+        }
+    }
+}
+
+fn images_list(endpoint: &Endpoint, ui: &Ui) -> i32 {
+    let resp = match exchange(endpoint, "GET", "/v1/images", &[], b"") {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 1;
+        }
+    };
+    if !ok_status(resp.status) {
+        show_failure(ui, &resp.body);
+        return 1;
+    }
+    let raw = String::from_utf8_lossy(&resp.body);
+    if ui.json {
+        println!("{raw}");
+        return 0;
+    }
+    match present::parse_images(&raw) {
+        Ok(rows) => {
+            print!("{}", present::format_images(&rows));
+            0
+        }
+        Err(err) => {
+            eprintln!("arena: {err}");
+            1
+        }
+    }
+}
+
+fn image_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("build") => image_build(endpoint, ui, &args[1..]),
+        None | Some("ls" | "list") => images_list(endpoint, ui),
+        _ => {
+            usage();
+            2
+        }
+    }
 }
 
 fn image_build(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
@@ -771,23 +908,164 @@ fn read_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     0
 }
 
+enum TunnelErr {
+    Transport(String),
+    Api(Vec<u8>),
+}
+
+fn open_tunnel(
+    endpoint: &Endpoint,
+    id: &str,
+    guest_port: u16,
+) -> Result<(Conn, Vec<u8>), TunnelErr> {
+    let mut reader = send_request(
+        endpoint,
+        "POST",
+        &format!("/v1/sandboxes/{id}/tunnel?port={guest_port}"),
+        &[],
+        b"",
+    )
+    .map_err(TunnelErr::Transport)?;
+    let head = http_codec::read_response_head(&mut reader)
+        .map_err(|err| TunnelErr::Transport(format!("response: {err}")))?;
+    if !ok_status(head.status) {
+        let body = read_rest_body(&mut reader, &head).unwrap_or_default();
+        return Err(TunnelErr::Api(body));
+    }
+    let buffered = reader.buffer().to_vec();
+    let conn = reader.into_inner();
+    Ok((conn, buffered))
+}
+
 fn forward(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     let Some(token) = args.first() else {
         eprintln!("arena: forward requires a sandbox");
         return 2;
     };
-    let Ok(id) = resolve_id(endpoint, ui, token) else {
-        return 1;
-    };
-    let Some(port) = args.get(1).and_then(|raw| raw.parse::<u16>().ok()) else {
-        eprintln!("arena: forward requires a guest port");
+    let Some(port_spec) = args.get(1) else {
+        eprintln!("arena: forward requires [LOCAL_PORT:]GUEST_PORT");
         return 2;
     };
-    let body = serde_json::json!({"guest_port": port}).to_string();
+    let (local_port, guest_port) = match present::parse_port_spec(port_spec) {
+        Ok(ports) => ports,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 2;
+        }
+    };
+    let mut bind = "127.0.0.1".to_string();
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("arena: --bind needs an address");
+                    return 2;
+                };
+                bind = val.clone();
+            }
+            other => {
+                eprintln!("arena: unknown argument {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Ok(row) = resolve_row(endpoint, ui, token) else {
+        return 1;
+    };
+    // Probe the guest port before binding locally so closed ports fail immediately.
+    match open_tunnel(endpoint, &row.sandbox_id, guest_port) {
+        Ok((probe, _)) => drop(probe),
+        Err(TunnelErr::Api(body)) => {
+            show_failure(ui, &body);
+            return 1;
+        }
+        Err(TunnelErr::Transport(msg)) => {
+            eprintln!("arena: {msg}");
+            return 1;
+        }
+    }
+    let listener = match TcpListener::bind(format!("{bind}:{local_port}")) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("arena: bind {bind}:{local_port}: {err}");
+            return 1;
+        }
+    };
+    let actual_local = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(local_port);
+    let label = if row.name.is_empty() {
+        present::short_id(&row.sandbox_id).to_string()
+    } else {
+        row.name.clone()
+    };
+    if ui.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "local_bind": bind,
+                "local_port": actual_local,
+                "guest_port": guest_port,
+                "sandbox_id": row.sandbox_id,
+            })
+        );
+    } else {
+        println!("forwarding {bind}:{actual_local} -> {label}:{guest_port} (Ctrl-C to stop)");
+    }
+    let _ = io::stdout().flush();
+
+    for incoming in listener.incoming() {
+        let Ok(mut local_tcp) = incoming else {
+            break;
+        };
+        let endpoint = endpoint.clone();
+        let id = row.sandbox_id.clone();
+        thread::spawn(move || match open_tunnel(&endpoint, &id, guest_port) {
+            Ok((mut remote, buffered)) => {
+                let _ = tunnel::pump(&mut local_tcp, &mut remote, &[], &buffered);
+            }
+            Err(TunnelErr::Api(body)) => {
+                let text = String::from_utf8_lossy(&body);
+                let msg = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| text.trim().to_string());
+                eprintln!("arena: tunnel {guest_port}: {msg}");
+            }
+            Err(TunnelErr::Transport(msg)) => {
+                eprintln!("arena: tunnel {guest_port}: {msg}");
+            }
+        });
+    }
+    0
+}
+
+fn extend_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    let Some(token) = args.first() else {
+        eprintln!("arena: extend requires a sandbox");
+        return 2;
+    };
+    let ttl_raw = flag(&args[1..], "--ttl").or_else(|| args.get(1).cloned());
+    let Some(ttl_raw) = ttl_raw else {
+        eprintln!("arena: extend requires a TTL in seconds (e.g. arena extend NAME 3600)");
+        return 2;
+    };
+    let Ok(ttl_s) = ttl_raw.parse::<u64>() else {
+        eprintln!("arena: bad ttl {ttl_raw:?}");
+        return 2;
+    };
+    let Ok(row) = resolve_row(endpoint, ui, token) else {
+        return 1;
+    };
+    let body = serde_json::json!({"ttl_s": ttl_s}).to_string();
     let resp = match exchange(
         endpoint,
         "POST",
-        &format!("/v1/sandboxes/{id}/forward"),
+        &format!("/v1/sandboxes/{}/extend", row.sandbox_id),
         &[],
         body.as_bytes(),
     ) {
@@ -806,9 +1084,13 @@ fn forward(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         return 0;
     }
     let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
-    let bind = value["host_bind"].as_str().unwrap_or("127.0.0.1");
-    let host_port = value["host_port"].as_u64().unwrap_or(0);
-    println!("{bind}:{host_port}");
+    let label = if row.name.is_empty() {
+        present::short_id(&row.sandbox_id).to_string()
+    } else {
+        row.name.clone()
+    };
+    let expires = value["expires_at"].as_str().unwrap_or("");
+    println!("{label}  expires {expires}");
     0
 }
 
@@ -1283,31 +1565,210 @@ fn ctx(ui: &Ui, explicit_config: Option<&Path>, args: &[String]) -> i32 {
     0
 }
 
-fn registry(args: &[String]) -> i32 {
+fn registry(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        usage();
+        return 2;
+    };
+    let rest = &args[1..];
+    if let Some(state_dir) = flag(rest, "--state-dir") {
+        return registry_local(sub, rest, &state_dir, ui);
+    }
+    match sub {
+        "list" | "ls" => {
+            let resp = match exchange(endpoint, "GET", "/v1/registry/allowlist", &[], b"") {
+                Ok(resp) => resp,
+                Err(err) => {
+                    eprintln!("arena: {err}");
+                    return 1;
+                }
+            };
+            if !ok_status(resp.status) {
+                show_failure(ui, &resp.body);
+                return 1;
+            }
+            if ui.json {
+                println!("{}", String::from_utf8_lossy(&resp.body));
+                return 0;
+            }
+            let value: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+            let list = value["allowlist"].as_array();
+            match list {
+                Some(items) if !items.is_empty() => {
+                    for item in items {
+                        if let Some(repo) = item.as_str() {
+                            println!("{repo}");
+                        }
+                    }
+                }
+                _ => println!("(empty)"),
+            }
+            0
+        }
+        "allow" => {
+            let repos = positional_args(rest);
+            if repos.is_empty() {
+                eprintln!("arena: registry allow requires at least one repository");
+                return 2;
+            }
+            let mut last_body = Vec::new();
+            for repo in &repos {
+                let body = serde_json::json!({"repo": repo}).to_string();
+                let resp = match exchange(
+                    endpoint,
+                    "POST",
+                    "/v1/registry/allowlist",
+                    &[],
+                    body.as_bytes(),
+                ) {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        eprintln!("arena: {err}");
+                        return 1;
+                    }
+                };
+                if !ok_status(resp.status) {
+                    show_failure(ui, &resp.body);
+                    return 1;
+                }
+                if !ui.json {
+                    let value: serde_json::Value =
+                        serde_json::from_slice(&resp.body).unwrap_or_default();
+                    println!("{}", value["repo"].as_str().unwrap_or(repo));
+                }
+                last_body = resp.body;
+            }
+            if ui.json {
+                println!("{}", String::from_utf8_lossy(&last_body));
+            }
+            0
+        }
+        "remove" | "rm" => {
+            let repos = positional_args(rest);
+            if repos.is_empty() {
+                eprintln!("arena: registry remove requires at least one repository");
+                return 2;
+            }
+            let mut last_body = Vec::new();
+            for repo in &repos {
+                let target = format!(
+                    "/v1/registry/allowlist?repo={}",
+                    http_codec::percent_encode(repo)
+                );
+                let resp = match exchange(endpoint, "DELETE", &target, &[], b"") {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        eprintln!("arena: {err}");
+                        return 1;
+                    }
+                };
+                if !ok_status(resp.status) {
+                    show_failure(ui, &resp.body);
+                    return 1;
+                }
+                if !ui.json {
+                    let value: serde_json::Value =
+                        serde_json::from_slice(&resp.body).unwrap_or_default();
+                    let name = value["repo"].as_str().unwrap_or(repo);
+                    if value["removed"].as_bool() == Some(true) {
+                        println!("removed {name}");
+                    } else {
+                        println!("not in allowlist: {name}");
+                    }
+                }
+                last_body = resp.body;
+            }
+            if ui.json {
+                println!("{}", String::from_utf8_lossy(&last_body));
+            }
+            0
+        }
+        _ => {
+            usage();
+            2
+        }
+    }
+}
+
+fn positional_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn registry_local(sub: &str, rest: &[String], state_dir: &str, ui: &Ui) -> i32 {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = args;
-        eprintln!("arena: registry allow edits the host allowlist; run it on the host");
+        let _ = (sub, rest, state_dir, ui);
+        eprintln!(
+            "arena: --state-dir edits the host allowlist file directly; omit it to call arenad remotely"
+        );
         1
     }
     #[cfg(target_os = "linux")]
     {
-        if args.first().map(String::as_str) != Some("allow") {
-            usage();
-            return 2;
+        let path = PathBuf::from(state_dir).join("registry/allowlist");
+        match sub {
+            "list" | "ls" => {
+                let list: Vec<String> =
+                    arena::regallow::load_allowlist(&path).into_iter().collect();
+                if ui.json {
+                    println!("{}", serde_json::json!({"allowlist": list}));
+                } else if list.is_empty() {
+                    println!("(empty)");
+                } else {
+                    for repo in list {
+                        println!("{repo}");
+                    }
+                }
+                0
+            }
+            "allow" => {
+                let repos = positional_args(rest);
+                if repos.is_empty() {
+                    eprintln!("arena: registry allow requires a repository");
+                    return 2;
+                }
+                if let Err(err) = build::append_allowlist(&path, &repos) {
+                    eprintln!("arena: {err}");
+                    return 1;
+                }
+                for repo in repos {
+                    println!("{repo}");
+                }
+                0
+            }
+            "remove" | "rm" => {
+                let repos = positional_args(rest);
+                if repos.is_empty() {
+                    eprintln!("arena: registry remove requires a repository");
+                    return 2;
+                }
+                for repo in repos {
+                    match build::remove_allowlist(&path, &repo) {
+                        Ok(true) => println!("removed {repo}"),
+                        Ok(false) => println!("not in allowlist: {repo}"),
+                        Err(err) => {
+                            eprintln!("arena: {err}");
+                            return 1;
+                        }
+                    }
+                }
+                0
+            }
+            _ => {
+                usage();
+                2
+            }
         }
-        let Some(repo) = args.get(1) else {
-            eprintln!("arena: registry allow requires a repository");
-            return 2;
-        };
-        let state = flag(args, "--state-dir").unwrap_or_else(|| "/var/lib/arena".into());
-        let path = PathBuf::from(state).join("registry/allowlist");
-        if let Err(err) = build::append_allowlist(&path, &[repo.clone()]) {
-            eprintln!("arena: {err}");
-            return 1;
-        }
-        println!("{repo}");
-        0
     }
 }
 
@@ -1395,6 +1856,43 @@ impl Write for Conn {
         match self {
             Conn::Unix(stream) => stream.flush(),
             Conn::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+impl TunnelStream for Conn {
+    fn raw_fd(&self) -> RawFd {
+        match self {
+            Conn::Unix(stream) => TunnelStream::raw_fd(stream),
+            Conn::Tls(stream) => TunnelStream::raw_fd(stream),
+        }
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Conn::Unix(stream) => TunnelStream::set_nonblocking(stream, nonblocking),
+            Conn::Tls(stream) => TunnelStream::set_nonblocking(stream, nonblocking),
+        }
+    }
+
+    fn set_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
+        match self {
+            Conn::Unix(stream) => TunnelStream::set_timeouts(stream, read, write),
+            Conn::Tls(stream) => TunnelStream::set_timeouts(stream, read, write),
+        }
+    }
+
+    fn wants_write(&self) -> bool {
+        match self {
+            Conn::Unix(stream) => TunnelStream::wants_write(stream),
+            Conn::Tls(stream) => TunnelStream::wants_write(stream),
+        }
+    }
+
+    fn shutdown_write(&mut self) {
+        match self {
+            Conn::Unix(stream) => TunnelStream::shutdown_write(stream),
+            Conn::Tls(stream) => TunnelStream::shutdown_write(stream),
         }
     }
 }

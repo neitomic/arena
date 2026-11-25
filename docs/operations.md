@@ -151,11 +151,15 @@ template-build publish \
 ## 5. Registry Allowlist, Metrics & GC
 
 ### Allowing Docker Hub Repositories
-Templates automatically append their `[docker].images` to `{state_dir}/registry/allowlist` on publish. To add another repository on the host:
+Templates automatically append their `[docker].images` to `{state_dir}/registry/allowlist` on publish. You can view, add, or remove repositories remotely from any configured `arena` client over mTLS:
 
 ```bash
-arena registry allow library/alpine --state-dir /var/lib/arena
+arena registry list
+arena registry allow postgres redis
+arena registry remove redis
 ```
+
+If `arenad-regallow` reads an allowlist file outside `paths.state_dir`, set `paths.registry_allowlist = "/var/lib/arena/registry/allowlist"` in `/etc/arena/arena.toml`. To edit the file directly on the Linux host without going through `arenad`, pass `--state-dir /var/lib/arena`.
 
 ### Prometheus Metrics
 `arenad` exposes Prometheus metrics on `http://127.0.0.1:9099`:

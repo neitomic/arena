@@ -105,7 +105,7 @@ pub struct Sandbox {
     pub state: SandboxState,
     pub busy: bool,
     pub child: Option<Child>,
-    pub forward_children: Vec<Child>,
+    pub forward_children: Vec<(u16, Child)>,
 }
 
 pub fn lock_sandboxes(app: &App) -> MutexGuard<'_, BTreeMap<String, Sandbox>> {
@@ -847,6 +847,45 @@ fn guest_exec(vsock: &Path, id: &str, cmd: Vec<String>, timeout_s: u64) -> Resul
     }
 }
 
+pub fn extend_ttl(app: &App, id: &str, ttl_s: u64) -> Result<String, ApiError> {
+    if ttl_s == 0 || ttl_s > app.config.limits.max_ttl_s {
+        return Err(ApiError::bad_request(format!(
+            "ttl_s must be 1..={}",
+            app.config.limits.max_ttl_s
+        )));
+    }
+    let meta = {
+        let mut map = lock_sandboxes(app);
+        match map.get_mut(id) {
+            None => return Err(ApiError::unknown_sandbox()),
+            Some(sandbox) if sandbox.state != SandboxState::Running => {
+                return Err(ApiError::unknown_sandbox());
+            }
+            Some(sandbox) if expired(&sandbox.meta.expires_at) => {
+                drop(map);
+                let _ = destroy(app, id);
+                return Err(ApiError::ttl_expired());
+            }
+            Some(sandbox) => {
+                let expires = Utc::now() + chrono::Duration::seconds(ttl_s as i64);
+                sandbox.meta.expires_at = expires.to_rfc3339_opts(SecondsFormat::Secs, true);
+                sandbox.meta.clone()
+            }
+        }
+    };
+    let path = app
+        .config
+        .paths
+        .state_dir
+        .join("sandboxes")
+        .join(id)
+        .join("meta.json");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+        let _ = fs::write(path, bytes);
+    }
+    Ok(meta.expires_at)
+}
+
 pub fn destroy(app: &App, id: &str) -> Result<Destroyed, ApiError> {
     let meta = {
         let mut map = lock_sandboxes(app);
@@ -923,10 +962,10 @@ fn teardown(
     sandbox_dir: &Path,
     jail_root: &Path,
     mut child: Option<Child>,
-    mut forward_children: Vec<Child>,
+    mut forward_children: Vec<(u16, Child)>,
     pid: Option<u32>,
 ) -> Result<(), ApiError> {
-    for fwd in &mut forward_children {
+    for (_, fwd) in &mut forward_children {
         let _ = fwd.kill();
         let _ = fwd.wait();
     }

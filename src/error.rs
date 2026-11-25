@@ -85,7 +85,15 @@ impl ApiError {
     }
 
     pub fn guest_port_closed() -> Self {
-        Self::new(502, "guest_port_closed", "dial to the guest port failed")
+        Self::new(
+            502,
+            "guest_port_closed",
+            "dial to guest 10.0.0.2 failed (service may be bound to 127.0.0.1 or not listening)",
+        )
+    }
+
+    pub fn guest_port_closed_msg(message: impl Into<String>) -> Self {
+        Self::new(502, "guest_port_closed", message)
     }
 
     pub fn kvm_unavailable(message: impl Into<String>) -> Self {

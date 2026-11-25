@@ -333,6 +333,35 @@ fn write_new(path: &Path, text: &str, mode: u32) -> Result<(), String> {
 
 macro_rules! io_wrap {
     ($ty:ty) => {
+        impl $ty {
+            pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
+                std::os::unix::io::AsRawFd::as_raw_fd(&self.inner.sock)
+            }
+
+            pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+                self.inner.sock.set_nonblocking(nonblocking)
+            }
+
+            pub fn set_timeouts(
+                &self,
+                read: Option<std::time::Duration>,
+                write: Option<std::time::Duration>,
+            ) -> io::Result<()> {
+                self.inner.sock.set_read_timeout(read)?;
+                self.inner.sock.set_write_timeout(write)
+            }
+
+            pub fn wants_write(&self) -> bool {
+                self.inner.conn.wants_write()
+            }
+
+            pub fn send_close_notify(&mut self) {
+                self.inner.conn.send_close_notify();
+                let _ = self.inner.flush();
+                let _ = self.inner.sock.shutdown(std::net::Shutdown::Write);
+            }
+        }
+
         impl Read for $ty {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                 self.inner.read(buf)
