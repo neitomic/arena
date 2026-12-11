@@ -3,6 +3,7 @@ max_sandboxes = 20
 max_total_mem_mib = 81920
 default_ttl_s = 1800
 max_ttl_s = 7200
+allow_no_ttl = false
 agent_ready_timeout_ms = 2000
 max_write_bytes = 67108864
 max_read_bytes = 67108864

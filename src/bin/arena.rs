@@ -202,8 +202,8 @@ fn print_usage(out: &mut impl Write) {
         out,
         "\
 usage:
-  arena [FLAGS] [HOST] create --template NAME [--version V] [--name NAME] [--ttl SEC] [--persist NAME:DIR]
-  arena [FLAGS] [HOST] create --image NAME[:TAG] [--name NAME] [--ttl SEC] [--persist NAME:DIR]
+  arena [FLAGS] [HOST] create --template NAME [--version V] [--name NAME] [--ttl DUR|--no-ttl] [--persist NAME:DIR]
+  arena [FLAGS] [HOST] create --image NAME[:TAG] [--name NAME] [--ttl DUR|--no-ttl] [--persist NAME:DIR]
   arena [FLAGS] [HOST] ps
   arena [FLAGS] [HOST] templates
   arena [FLAGS] [HOST] images
@@ -212,7 +212,7 @@ usage:
   arena [FLAGS] [HOST] write NAME GUEST_PATH LOCAL_FILE
   arena [FLAGS] [HOST] read NAME GUEST_PATH
   arena [FLAGS] [HOST] forward NAME [LOCAL_PORT:]GUEST_PORT [--bind ADDR]
-  arena [FLAGS] [HOST] extend NAME [--ttl] SEC
+  arena [FLAGS] [HOST] extend NAME [--ttl] DUR | --no-ttl
   arena [FLAGS] [HOST] destroy NAME
   arena [FLAGS] [HOST] image ls|list
   arena [FLAGS] [HOST] image build NAME[:TAG] --from TEMPLATE@VERSION [--context DIR]
@@ -232,6 +232,7 @@ arena ctx NAME sets the default host, like kubectx. arena ctx - switches back.
 shell is a terminal, so clear, top, and htop can use it. Ctrl-C goes to the guest.
 forward binds on this machine and tunnels to the guest (127.0.0.1 and eth0) over mTLS.
 --persist NAME:DIR attaches a persistent ext4 volume image at DIR. Repeat the flag for another directory.
+DUR is seconds or a duration (e.g. 600, 30m, 24h, 7d, 1h30m), or 0/never (same as --no-ttl; requires host limits.allow_no_ttl = true).
 With no HOST, arena uses that default, or the only host in ~/.arena/config.
   --config FILE   --host NAME|HOST:PORT   --sock PATH
   --tls-ca CA --tls-cert CERT --tls-key KEY [--tls-name NAME]
@@ -533,9 +534,77 @@ fn image_build(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     0
 }
 
+fn next_flag_value<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
+    *i += 1;
+    match args.get(*i) {
+        Some(value) if !value.starts_with("--") => Ok(value.as_str()),
+        _ => Err(format!("{name} needs a value")),
+    }
+}
+
 fn create(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
-    let template = flag(args, "--template");
-    let image = flag(args, "--image");
+    let mut template: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut image: Option<String> = None;
+    let mut mem: Option<String> = None;
+    let mut vcpu: Option<String> = None;
+    let mut ttl_raw: Option<String> = None;
+    let mut no_ttl = false;
+    let mut name: Option<String> = None;
+    let mut persist_raws: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let flag_name = args[i].as_str();
+        let next = |i: &mut usize| match next_flag_value(args, i, flag_name) {
+            Ok(value) => Ok(value.to_string()),
+            Err(err) => {
+                eprintln!("arena: {err}");
+                Err(2)
+            }
+        };
+        match flag_name {
+            "--template" => match next(&mut i) {
+                Ok(v) => template = Some(v),
+                Err(code) => return code,
+            },
+            "--version" => match next(&mut i) {
+                Ok(v) => version = Some(v),
+                Err(code) => return code,
+            },
+            "--image" => match next(&mut i) {
+                Ok(v) => image = Some(v),
+                Err(code) => return code,
+            },
+            "--mem" => match next(&mut i) {
+                Ok(v) => mem = Some(v),
+                Err(code) => return code,
+            },
+            "--vcpu" => match next(&mut i) {
+                Ok(v) => vcpu = Some(v),
+                Err(code) => return code,
+            },
+            "--ttl" => match next(&mut i) {
+                Ok(v) => ttl_raw = Some(v),
+                Err(code) => return code,
+            },
+            "--no-ttl" => {
+                no_ttl = true;
+            }
+            "--name" => match next(&mut i) {
+                Ok(v) => name = Some(v),
+                Err(code) => return code,
+            },
+            "--persist" => match next(&mut i) {
+                Ok(v) => persist_raws.push(v),
+                Err(code) => return code,
+            },
+            other => {
+                eprintln!("arena: unknown argument {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
     let mut body = serde_json::Map::new();
     match (template, image) {
         (Some(_), Some(_)) => {
@@ -548,7 +617,7 @@ fn create(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         }
         (Some(template), None) => {
             body.insert("template".into(), serde_json::Value::String(template));
-            if let Some(version) = flag(args, "--version") {
+            if let Some(version) = version {
                 body.insert(
                     "template_version".into(),
                     serde_json::Value::String(version),
@@ -556,35 +625,45 @@ fn create(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
             }
         }
         (None, Some(image)) => {
-            if flag(args, "--version").is_some() {
+            if version.is_some() {
                 eprintln!("arena: --version is for --template");
                 return 2;
             }
             body.insert("image".into(), serde_json::Value::String(image));
         }
     }
-    if let Some(mem) = flag(args, "--mem") {
+    if let Some(mem) = mem {
         let Ok(val) = mem.parse::<u32>() else {
             eprintln!("arena: bad --mem {mem:?}");
             return 2;
         };
         body.insert("mem_mib".into(), serde_json::json!(val));
     }
-    if let Some(vcpu) = flag(args, "--vcpu") {
+    if let Some(vcpu) = vcpu {
         let Ok(val) = vcpu.parse::<u32>() else {
             eprintln!("arena: bad --vcpu {vcpu:?}");
             return 2;
         };
         body.insert("vcpu".into(), serde_json::json!(val));
     }
-    if let Some(ttl) = flag(args, "--ttl") {
-        let Ok(val) = ttl.parse::<u64>() else {
-            eprintln!("arena: bad --ttl {ttl:?}");
-            return 2;
-        };
-        body.insert("ttl_s".into(), serde_json::json!(val));
+    if no_ttl && ttl_raw.is_some() {
+        eprintln!("arena: pass --no-ttl or --ttl, not both");
+        return 2;
     }
-    if let Some(name) = flag(args, "--name") {
+    if no_ttl {
+        body.insert("ttl_s".into(), serde_json::json!(0));
+    } else if let Some(ttl) = ttl_raw {
+        match present::parse_ttl(&ttl) {
+            Ok(val) => {
+                body.insert("ttl_s".into(), serde_json::json!(val));
+            }
+            Err(err) => {
+                eprintln!("arena: bad --ttl {ttl:?}: {err}");
+                return 2;
+            }
+        }
+    }
+    if let Some(name) = name {
         if let Err(err) = present::validate_name(&name) {
             eprintln!("arena: {err}");
             return 2;
@@ -592,7 +671,7 @@ fn create(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         body.insert("name".into(), serde_json::Value::String(name));
     }
     let mut persists = Vec::new();
-    for raw in flags(args, "--persist") {
+    for raw in persist_raws {
         match arena::volume::parse(&raw) {
             Ok(spec) => persists.push(spec),
             Err(err) => {
@@ -1049,14 +1128,12 @@ fn extend_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
         eprintln!("arena: extend requires a sandbox");
         return 2;
     };
-    let ttl_raw = flag(&args[1..], "--ttl").or_else(|| args.get(1).cloned());
-    let Some(ttl_raw) = ttl_raw else {
-        eprintln!("arena: extend requires a TTL in seconds (e.g. arena extend NAME 3600)");
-        return 2;
-    };
-    let Ok(ttl_s) = ttl_raw.parse::<u64>() else {
-        eprintln!("arena: bad ttl {ttl_raw:?}");
-        return 2;
+    let ttl_s = match present::parse_extend_ttl(&args[1..]) {
+        Ok(ttl_s) => ttl_s,
+        Err(err) => {
+            eprintln!("arena: {err}");
+            return 2;
+        }
     };
     let Ok(row) = resolve_row(endpoint, ui, token) else {
         return 1;
@@ -1089,7 +1166,7 @@ fn extend_cmd(endpoint: &Endpoint, ui: &Ui, args: &[String]) -> i32 {
     } else {
         row.name.clone()
     };
-    let expires = value["expires_at"].as_str().unwrap_or("");
+    let expires = present::display_expires(value["expires_at"].as_str());
     println!("{label}  expires {expires}");
     0
 }

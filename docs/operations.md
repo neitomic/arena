@@ -58,12 +58,25 @@ systemctl enable --now arenad-net arenad-dns arenad-squid arenad-registry arenad
 
 > If you only run a subset of host caches (e.g. without `devpi`/`verdaccio`/`athens`/`crates`), pass `--allow-degraded` to `arenad` in `arenad.service` so startup skips probing unused cache ports.
 
+### Long-Running Sandboxes (`[limits]`)
+
+By default, sandboxes expire after `default_ttl_s = 1800` (30m), `max_ttl_s = 7200` (2h), and no-TTL sandboxes are disabled (`allow_no_ttl = false`). To allow long-lived sandboxes on a host, update `/etc/arena/arena.toml` and restart `arenad`:
+
+```toml
+[limits]
+default_ttl_s = 1800
+max_ttl_s = 604800   # e.g. 7 days (or 0 to uncap finite TTLs)
+allow_no_ttl = true  # allow --no-ttl / --ttl never / ttl_s = 0
+```
+
+No-TTL sandboxes run until explicitly destroyed with `arena destroy` (or until `arenad` stops/restarts, which drains running sandboxes and unmounts persistent volumes cleanly).
+
 ## 3. Configure mTLS for Remote Clients
 
 Generate a CA, server certificate, and client certificate with `arena tls init`:
 
 ```bash
-arena tls init --dir ./tls --san 192.168.1.42 --san arenad.internal
+arena tls init --dir ./tls --san 198.51.100.10 --san arenad.internal
 ```
 
 - Keep `ca.key` private and out of git.
@@ -175,7 +188,7 @@ Runs daily via `arena-gc.timer` (or manually via `arena-gc --state-dir /var/lib/
 2. Trims `crates`, `athens/modules`, and `verdaccio/storage` (`.tgz` only) oldest-mtime-first under `lang_cap` (10 GiB).
 3. Stops and rebuilds `devpi/server` if over `devpi_cap` (10 GiB).
 4. Keeps the 3 newest versions of each template plus any versions pinned by live sandboxes or published project images.
-5. Removes stale `sandboxes/sb-*` directories older than 24h.
+5. Removes stale `sandboxes/sb-*` directories older than 24h (skipping any live sandbox whose cgroup or Firecracker process is still active).
 
 ### Manual Recovery (`arenad reclaim`)
 After an unclean host crash, `arenad` runs `reclaim` automatically at startup. You can also invoke it manually when `arenad` is stopped:

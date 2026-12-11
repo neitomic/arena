@@ -18,8 +18,8 @@ description: >
 
 ```bash
 arena ctx            # list configured hosts
-arena ctx pc         # set default host
-arena ctx -          # switch back to previous host
+arena ctx sandbox    # set default host
+arena ctx -          # switch to previous host
 ```
 
 Output is plain text by default; add `--json` to print raw API JSON. If running from a source checkout before installing `arena` into `PATH`, use `./target/debug/arena` (or `./target/release/arena`).
@@ -31,8 +31,10 @@ arena --help
 arena ps
 arena templates
 arena images
-arena create --template base --name NAME --ttl 300 --persist work:/work
-arena extend NAME 3600
+arena create --template base --name NAME --ttl 30m --persist work:/work
+arena create --template base --name NAME --no-ttl --persist work:/work
+arena extend NAME 24h
+arena extend NAME --no-ttl
 arena shell NAME
 arena exec NAME --cwd /work -- CMD...
 arena write NAME /work/file.txt ./local.txt
@@ -49,10 +51,10 @@ arena destroy NAME
 - `shell` opens a raw interactive terminal (Ctrl-C goes to the guest; `clear`, `top`, `htop` work; leave with `exit` or Ctrl-D).
 - `exec` streams stdout/stderr live. Only one `exec` runs per sandbox at a time (`409 sandbox_busy`).
 - `forward` binds on **this client machine** (`127.0.0.1` by default, override with `--bind`) and tunnels TCP over mTLS → `arenad` → guest vsock (`arena-agent` dials `127.0.0.1:<port>` first, then `10.0.0.2:<port>`). Stop with Ctrl-C; no stale host-side forwarders are left behind.
-- `extend NAME SEC` resets the sandbox TTL from now (up to `limits.max_ttl_s`).
+- `--ttl` and `extend` accept seconds or duration suffixes (`s`, `m`, `h`, `d`, `w`, and compounds like `1h30m`, `7d`), or `0`/`never` (same as `--no-ttl`). No-TTL sandboxes require `limits.allow_no_ttl = true` in `/etc/arena/arena.toml` on the host; `extend NAME DUR` resets the TTL from now (up to `limits.max_ttl_s`, or uncapped if `max_ttl_s = 0`).
 - `registry list|allow|remove` talks to `arenad` remotely over mTLS (pass `--state-dir DIR` only when editing the file locally on the Linux host).
 - Restored snapshots keep their template's `vcpu` and `mem_mib`; leave `--mem` and `--vcpu` unset.
-- Use a short `--ttl` for quick checks and destroy test sandboxes when finished. Leave sandboxes you did not create running.
+- Use a short `--ttl` for quick checks and destroy test sandboxes when finished; only use `--no-ttl` when the user wants a long-lived sandbox. Leave sandboxes you did not create running.
 
 ## Project Images
 

@@ -1504,6 +1504,87 @@ Content-Length: 67108865\r\n\
     }
 
     #[test]
+    fn extend_no_ttl_respects_host_policy_and_never_expires() {
+        let dir = std::env::temp_dir().join(format!(
+            "arenad-api-nottl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sandboxes/sb-long")).unwrap();
+
+        // Disabled by default.
+        let app_disabled = test_app(&dir);
+        insert_sandbox(&app_disabled, meta("sb-long", "2099-01-01T00:00:00Z"));
+        let denied = call(
+            &app_disabled,
+            &request("POST", "/v1/sandboxes/sb-long/extend", "", r#"{"ttl_s":0}"#),
+        );
+        assert_eq!(denied.status, 400);
+        let denied_body: Value = serde_json::from_slice(&denied.body).unwrap();
+        assert!(
+            denied_body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("allow_no_ttl")
+        );
+
+        // Enabled via limits.allow_no_ttl = true.
+        let mut config = Config::default();
+        config.paths.state_dir = dir.clone();
+        config.paths.api_sock = dir.join("api.sock");
+        config.limits.allow_no_ttl = true;
+        let mut app = App::new(config, true);
+        app.allowed_gids = vec![nix::unistd::getgid().as_raw()];
+        let app = Arc::new(app);
+        insert_sandbox(&app, meta("sb-long", "2099-01-01T00:00:00Z"));
+        spawn_vsock(&runtime::vsock_sock(&dir, "sb-long"));
+
+        let resp = call(
+            &app,
+            &request("POST", "/v1/sandboxes/sb-long/extend", "", r#"{"ttl_s":0}"#),
+        );
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["expires_at"], crate::config::NEVER_EXPIRES);
+
+        // A no-TTL sandbox stays live for exec and can be given a finite TTL again.
+        let exec_resp = call(
+            &app,
+            &request(
+                "POST",
+                "/v1/sandboxes/sb-long/exec",
+                "Content-Type: application/json\r\n",
+                r#"{"cmd":["/bin/echo","still-here"],"cwd":"/","timeout_s":5}"#,
+            ),
+        );
+        assert_eq!(
+            exec_resp.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&exec_resp.body)
+        );
+        assert!(String::from_utf8_lossy(&exec_resp.body).contains("still-here"));
+
+        let back = call(
+            &app,
+            &request(
+                "POST",
+                "/v1/sandboxes/sb-long/extend",
+                "",
+                r#"{"ttl_s":1800}"#,
+            ),
+        );
+        assert_eq!(back.status, 200);
+        let back_body: Value = serde_json::from_slice(&back.body).unwrap();
+        assert_ne!(back_body["expires_at"], crate::config::NEVER_EXPIRES);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tunnel_relays_to_guest_loopback() {
         let dir = std::env::temp_dir().join(format!(
             "arenad-api-tun-{}-{}",

@@ -428,4 +428,44 @@ mod tests {
         assert!(parse_args(&s(&["fwd"])).is_err());
         assert!(parse_args(&s(&["--nope"])).is_err());
     }
+
+    #[test]
+    fn reap_expired_keeps_no_ttl_sandboxes_and_removes_expired_ones() {
+        let dir = std::env::temp_dir().join(format!(
+            "arenad-reap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut config = Config::default();
+        config.paths.state_dir = dir.clone();
+        let app = App::new(config, true);
+        let mk = |id: &str, expires_at: &str| runtime::Meta {
+            sandbox_id: id.into(),
+            template: "base".into(),
+            template_version: "1.0.0".into(),
+            spec_sha256: "abc".into(),
+            slot: 0,
+            mem_mib: 1024,
+            vcpu: 1,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: expires_at.into(),
+            pid: 0,
+            forwards: Vec::new(),
+            name: String::new(),
+            persists: Vec::new(),
+        };
+        api::insert_sandbox(&app, mk("sb-never", crate::config::NEVER_EXPIRES));
+        api::insert_sandbox(&app, mk("sb-expired", "2000-01-01T00:00:00Z"));
+        reap_expired(&app);
+        let map = runtime::lock_sandboxes(&app);
+        assert!(map.contains_key("sb-never"));
+        assert!(!map.contains_key("sb-expired"));
+        drop(map);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

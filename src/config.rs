@@ -1,9 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
 use serde::Deserialize;
 
 use crate::error::ApiError;
+
+pub const NEVER_EXPIRES: &str = "never";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -29,6 +32,8 @@ pub struct Limits {
     pub default_ttl_s: u64,
     #[serde(default = "default_max_ttl")]
     pub max_ttl_s: u64,
+    #[serde(default)]
+    pub allow_no_ttl: bool,
     #[serde(default = "default_ready_timeout")]
     pub agent_ready_timeout_ms: u64,
     #[serde(default = "default_chunk")]
@@ -117,12 +122,62 @@ impl Default for Limits {
             max_total_mem_mib: default_max_total_mem(),
             default_ttl_s: default_ttl(),
             max_ttl_s: default_max_ttl(),
+            allow_no_ttl: false,
             agent_ready_timeout_ms: default_ready_timeout(),
             max_write_bytes: default_chunk(),
             max_read_bytes: default_chunk(),
             rootfs_quota_bytes: default_quota(),
         }
     }
+}
+
+impl Limits {
+    pub fn validate_ttl(&self, ttl_s: u64) -> Result<u64, ApiError> {
+        if ttl_s == 0 {
+            if !self.allow_no_ttl {
+                return Err(ApiError::bad_request(
+                    "no-ttl sandboxes are disabled on this host (set limits.allow_no_ttl = true)",
+                ));
+            }
+            return Ok(0);
+        }
+        if self.max_ttl_s > 0 && ttl_s > self.max_ttl_s {
+            let hint = if self.allow_no_ttl {
+                " (or 0 for no expiry)"
+            } else {
+                ""
+            };
+            return Err(ApiError::bad_request(format!(
+                "ttl_s must be 1..={}{hint}",
+                self.max_ttl_s
+            )));
+        }
+        compute_expires_at(Utc::now(), ttl_s)?;
+        Ok(ttl_s)
+    }
+}
+
+pub fn compute_expires_at(now: DateTime<Utc>, ttl_s: u64) -> Result<String, ApiError> {
+    if ttl_s == 0 {
+        return Ok(NEVER_EXPIRES.to_string());
+    }
+    let expires = i64::try_from(ttl_s)
+        .ok()
+        .and_then(Duration::try_seconds)
+        .and_then(|delta| now.checked_add_signed(delta))
+        .filter(|when| when.year() <= 9999)
+        .ok_or_else(|| ApiError::bad_request("ttl_s is too large"))?;
+    Ok(expires.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+pub fn is_expired(expires_at: &str) -> bool {
+    if expires_at.is_empty() || expires_at == NEVER_EXPIRES {
+        return false;
+    }
+    let Ok(when) = DateTime::parse_from_rfc3339(expires_at) else {
+        return false;
+    };
+    Utc::now() > when
 }
 
 impl Default for Paths {
@@ -682,10 +737,55 @@ mod tests {
         assert_eq!(cfg.limits.max_total_mem_mib, 81_920);
         assert_eq!(cfg.limits.default_ttl_s, 1_800);
         assert_eq!(cfg.limits.max_ttl_s, 7_200);
+        assert!(!cfg.limits.allow_no_ttl);
         assert_eq!(cfg.limits.rootfs_quota_bytes, 12_884_901_888);
         assert_eq!(cfg.auth.allowed_gids, vec!["arena-agents".to_string()]);
         assert!(cfg.tcp.listen.is_none());
         assert!(cfg.tls.cert.is_none());
+    }
+
+    #[test]
+    fn ttl_validation_and_expiry_helpers() {
+        let mut limits = Limits::default();
+        assert_eq!(limits.validate_ttl(600).unwrap(), 600);
+        assert_eq!(limits.validate_ttl(7_200).unwrap(), 7_200);
+        let err = limits.validate_ttl(0).unwrap_err();
+        assert_eq!(err.code, "bad_request");
+        assert!(err.message.contains("allow_no_ttl"));
+        let err = limits.validate_ttl(7_201).unwrap_err();
+        assert_eq!(err.message, "ttl_s must be 1..=7200");
+
+        limits.allow_no_ttl = true;
+        assert_eq!(limits.validate_ttl(0).unwrap(), 0);
+        let err = limits.validate_ttl(7_201).unwrap_err();
+        assert_eq!(err.message, "ttl_s must be 1..=7200 (or 0 for no expiry)");
+
+        limits.max_ttl_s = 0;
+        assert_eq!(limits.validate_ttl(30 * 86_400).unwrap(), 30 * 86_400);
+        assert!(limits.validate_ttl(u64::MAX).is_err());
+
+        let base = DateTime::parse_from_rfc3339("2026-12-11T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(compute_expires_at(base, 0).unwrap(), NEVER_EXPIRES);
+        assert_eq!(
+            compute_expires_at(base, 86_400).unwrap(),
+            "2026-12-12T00:00:00Z"
+        );
+        assert!(compute_expires_at(base, 10_000 * 365 * 86_400).is_err());
+
+        assert!(!is_expired(""));
+        assert!(!is_expired(NEVER_EXPIRES));
+        assert!(!is_expired("2099-01-01T00:00:00Z"));
+        assert!(is_expired("2000-01-01T00:00:00Z"));
+
+        let parsed: Config = toml::from_str(
+            "[limits]\nallow_no_ttl = true\nmax_ttl_s = 604800\ndefault_ttl_s = 0\n",
+        )
+        .unwrap();
+        assert!(parsed.limits.allow_no_ttl);
+        assert_eq!(parsed.limits.max_ttl_s, 604_800);
+        assert_eq!(parsed.limits.default_ttl_s, 0);
     }
 
     #[test]
@@ -698,9 +798,9 @@ mod tests {
     fn sample() -> ClientConfig {
         ClientConfig::parse_at(
             "\
-# laptop to the PC
+# laptop to the sandbox host
 Host pc lab
-    HostName 192.168.1.42
+    HostName 198.51.100.10
     Port 7443 # forwarded
 
 Host dev*
@@ -745,8 +845,8 @@ Host pc
                 cert,
                 key,
             } => {
-                assert_eq!(addr, "192.168.1.42:7443");
-                assert_eq!(name, "192.168.1.42");
+                assert_eq!(addr, "198.51.100.10:7443");
+                assert_eq!(name, "198.51.100.10");
                 assert_eq!(ca, PathBuf::from("/cfg/ca.crt"));
                 assert_eq!(cert, PathBuf::from("/abs/client.crt"));
                 assert_eq!(key, PathBuf::from("/cfg/client.key"));
@@ -794,14 +894,14 @@ Host pc
         let cfg = sample();
         match cfg
             .endpoint(&ClientFlags {
-                host: Some("192.168.1.9:7443".into()),
+                host: Some("198.51.100.9:7443".into()),
                 ca: Some("/override.crt".into()),
                 ..ClientFlags::default()
             })
             .unwrap()
         {
             ClientEndpoint::Tls { addr, ca, cert, .. } => {
-                assert_eq!(addr, "192.168.1.9:7443");
+                assert_eq!(addr, "198.51.100.9:7443");
                 assert_eq!(ca, PathBuf::from("/override.crt"));
                 assert_eq!(cert, PathBuf::from("/abs/client.crt"));
             }
@@ -818,7 +918,7 @@ Host pc
         );
         let err = cfg
             .endpoint(&ClientFlags {
-                host: Some("192.168.1.42:7443".into()),
+                host: Some("198.51.100.10:7443".into()),
                 ..ClientFlags::default()
             })
             .unwrap_err();
@@ -881,7 +981,7 @@ Host pc
         assert_eq!(default_host(&names, None), None);
         assert_eq!(default_host(&["pc".into()], None).as_deref(), Some("pc"));
         assert_eq!(default_host(&names, Some("lab")).as_deref(), Some("lab"));
-        let dir = std::env::temp_dir().join(format!("arena-ctx-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("arena-cfg-ctx-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         set_context(&dir, "pc").unwrap();
         set_context(&dir, "lab").unwrap();

@@ -2,7 +2,16 @@
 
 use serde::Deserialize;
 
+use crate::config::NEVER_EXPIRES;
+
 pub const SHORT_LEN: usize = 12;
+
+fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Row {
@@ -15,7 +24,7 @@ pub struct Row {
     pub template_version: String,
     #[serde(default)]
     pub created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub expires_at: String,
     #[serde(default)]
     pub mem_mib: u32,
@@ -47,6 +56,118 @@ pub struct ImageRow {
     pub parent: String,
     #[serde(default)]
     pub built_at: String,
+}
+
+pub fn display_expires(expires_at: Option<&str>) -> &str {
+    match expires_at.map(str::trim) {
+        None | Some("") | Some(NEVER_EXPIRES) => NEVER_EXPIRES,
+        Some(ts) => ts,
+    }
+}
+
+/// Parse a CLI TTL value into seconds, where `0` means no expiry.
+///
+/// Accepts `0`, `never`, `none` (case-insensitive), plain seconds (`600`),
+/// or duration suffixes `s`, `m`, `h`, `d`, `w` including compounds (`1h30m`, `7d`).
+pub fn parse_ttl(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("expected seconds, duration (e.g. 30m, 24h, 7d), or never".into());
+    }
+    if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("never")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok(0);
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed
+            .parse::<u64>()
+            .map_err(|_| "ttl is too large".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut total: u64 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start || i >= bytes.len() {
+            return Err("expected seconds, duration (e.g. 30m, 24h, 7d, 1h30m), or never".into());
+        }
+        let amount = trimmed[num_start..i]
+            .parse::<u64>()
+            .map_err(|_| "ttl is too large".to_string())?;
+        let mult: u64 = match bytes[i].to_ascii_lowercase() {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3_600,
+            b'd' => 86_400,
+            b'w' => 604_800,
+            _ => {
+                return Err(format!(
+                    "unknown unit {:?} (use s, m, h, d, or w)",
+                    trimmed[i..].chars().next().unwrap_or('?')
+                ));
+            }
+        };
+        i += 1;
+        let part = amount
+            .checked_mul(mult)
+            .ok_or_else(|| "ttl is too large".to_string())?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| "ttl is too large".to_string())?;
+    }
+    if total == 0 {
+        return Err("ttl duration must be > 0 (use 0 or never for no expiry)".into());
+    }
+    Ok(total)
+}
+
+/// Parse the TTL arguments to `arena extend NAME ...`.
+pub fn parse_extend_ttl(args: &[String]) -> Result<u64, String> {
+    let mut ttl_raw: Option<&str> = None;
+    let mut no_ttl = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-ttl" => {
+                no_ttl = true;
+            }
+            "--ttl" => {
+                i += 1;
+                let Some(val) = args.get(i).filter(|v| !v.starts_with("--")) else {
+                    return Err("--ttl needs a value".into());
+                };
+                if ttl_raw.is_some() {
+                    return Err("pass TTL once".into());
+                }
+                ttl_raw = Some(val.as_str());
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument {other}"));
+            }
+            other => {
+                if ttl_raw.is_some() {
+                    return Err(format!("unexpected argument {other}"));
+                }
+                ttl_raw = Some(other);
+            }
+        }
+        i += 1;
+    }
+    if no_ttl && ttl_raw.is_some() {
+        return Err("pass --no-ttl or a TTL value, not both".into());
+    }
+    if no_ttl {
+        return Ok(0);
+    }
+    let Some(raw) = ttl_raw else {
+        return Err("extend requires a TTL (e.g. arena extend NAME 3600, 24h, or --no-ttl)".into());
+    };
+    parse_ttl(raw).map_err(|err| format!("bad ttl {raw:?}: {err}"))
 }
 
 pub fn parse_port_spec(spec: &str) -> Result<(u16, u16), String> {
@@ -251,7 +372,7 @@ pub fn format_ps(rows: &[Row]) -> String {
                 row.sandbox_id.clone(),
                 row.name.clone(),
                 image,
-                row.expires_at.clone(),
+                display_expires(Some(&row.expires_at)).to_string(),
             ]
         })
         .collect();
@@ -489,5 +610,63 @@ mod tests {
         assert!(imgs.contains("app:dev"));
         assert!(imgs.contains("base@1.1.0"));
         assert_eq!(format_images(&[]), "no images\n");
+    }
+
+    #[test]
+    fn parses_ttl_durations_and_extend_args() {
+        assert_eq!(parse_ttl("0").unwrap(), 0);
+        assert_eq!(parse_ttl("never").unwrap(), 0);
+        assert_eq!(parse_ttl("NEVER").unwrap(), 0);
+        assert_eq!(parse_ttl("none").unwrap(), 0);
+        assert_eq!(parse_ttl("600").unwrap(), 600);
+        assert_eq!(parse_ttl("30s").unwrap(), 30);
+        assert_eq!(parse_ttl("30m").unwrap(), 1_800);
+        assert_eq!(parse_ttl("24h").unwrap(), 86_400);
+        assert_eq!(parse_ttl("7d").unwrap(), 604_800);
+        assert_eq!(parse_ttl("2w").unwrap(), 1_209_600);
+        assert_eq!(parse_ttl("1h30m").unwrap(), 5_400);
+        assert_eq!(parse_ttl("1D12H30M15S").unwrap(), 131_415);
+
+        assert!(parse_ttl("").is_err());
+        assert!(parse_ttl("0s").is_err());
+        assert!(parse_ttl("0h0m").is_err());
+        assert!(parse_ttl("-10m").is_err());
+        assert!(parse_ttl("10ms").is_err());
+        assert!(parse_ttl("1h30").is_err());
+        assert!(parse_ttl("h").is_err());
+        assert!(parse_ttl("10x").is_err());
+        assert!(parse_ttl("18446744073709551615d").is_err());
+
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_extend_ttl(&s(&["3600"])).unwrap(), 3_600);
+        assert_eq!(parse_extend_ttl(&s(&["24h"])).unwrap(), 86_400);
+        assert_eq!(parse_extend_ttl(&s(&["never"])).unwrap(), 0);
+        assert_eq!(parse_extend_ttl(&s(&["0"])).unwrap(), 0);
+        assert_eq!(parse_extend_ttl(&s(&["--ttl", "7d"])).unwrap(), 604_800);
+        assert_eq!(parse_extend_ttl(&s(&["--ttl", "never"])).unwrap(), 0);
+        assert_eq!(parse_extend_ttl(&s(&["--no-ttl"])).unwrap(), 0);
+
+        assert!(parse_extend_ttl(&s(&[])).is_err());
+        assert!(parse_extend_ttl(&s(&["--no-ttl", "3600"])).is_err());
+        assert!(parse_extend_ttl(&s(&["--no-ttl", "--ttl", "1h"])).is_err());
+        assert!(parse_extend_ttl(&s(&["--ttl"])).is_err());
+        assert!(parse_extend_ttl(&s(&["--ttl", "--no-ttl"])).is_err());
+        assert!(parse_extend_ttl(&s(&["10m", "20m"])).is_err());
+        assert!(parse_extend_ttl(&s(&["--bogus"])).is_err());
+
+        assert_eq!(display_expires(None), "never");
+        assert_eq!(display_expires(Some("")), "never");
+        assert_eq!(display_expires(Some("never")), "never");
+        assert_eq!(
+            display_expires(Some("2026-12-11T00:00:00Z")),
+            "2026-12-11T00:00:00Z"
+        );
+        let parsed = parse_list(
+            r#"[{"sandbox_id":"sb-01","name":"long","template":"base","template_version":"1.0.0","expires_at":"never"},{"sandbox_id":"sb-02","name":"nullx","expires_at":null}]"#,
+        )
+        .unwrap();
+        let table = format_ps(&parsed);
+        assert!(table.contains("never"));
+        assert_eq!(table.matches("never").count(), 2);
     }
 }

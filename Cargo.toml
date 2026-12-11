@@ -3,6 +3,10 @@ name = "arena"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+description = "Minimal Firecracker microVM sandbox broker and cross-platform CLI"
+license = "MIT"
+repository = "https://github.com/neitomic/arena"
+readme = "README.md"
 publish = false
 
 [dependencies]

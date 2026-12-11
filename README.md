@@ -43,8 +43,8 @@ cargo build --bin arena
 `~/.arena/config` uses SSH-config syntax (first matching value wins). Omit a host block to use the local Unix socket (`/run/arena/api.sock`).
 
 ```sshconfig
-Host pc
-    HostName 192.168.1.42
+Host sandbox
+    HostName 198.51.100.10
     Port 7443
     TlsCa ~/certs/ca.crt
     TlsCert ~/certs/client.crt
@@ -55,7 +55,7 @@ Select a default host context (like `kubectx`):
 
 ```bash
 arena ctx            # list configured hosts
-arena ctx pc         # set default host
+arena ctx sandbox    # set default host
 arena ctx -          # switch to previous host
 ```
 
@@ -68,15 +68,20 @@ arena templates
 arena images
 
 # Create a sandbox from the latest stable version of a template
-arena create --template base --name demo --ttl 600
+# --ttl accepts seconds or durations (30m, 24h, 7d, 1h30m), or --no-ttl / --ttl never (requires host limits.allow_no_ttl = true)
+arena create --template base --name demo --ttl 10m
 
 # Create with persistent sparse ext4 volumes (up to template volume_slots, default 4)
-arena create --template base --version 1.1.0 --name dev --ttl 1800 \
+arena create --template base --version 1.1.0 --name dev --ttl 24h \
   --persist work:/work \
   --persist cache:/root/.cache
 
-# Extend a running sandbox's TTL
-arena extend dev 3600
+# Create a long-lived sandbox with no expiry (when host sets limits.allow_no_ttl = true)
+arena create --template base --name long-dev --no-ttl --persist work:/work
+
+# Extend a running sandbox's TTL (or remove expiry with --no-ttl / never)
+arena extend dev 2h
+arena extend dev --no-ttl
 
 # Open an interactive raw terminal (Ctrl-C goes to guest; exit or Ctrl-D leaves)
 arena shell dev
@@ -135,3 +140,7 @@ arena skill uninstall --target all
 - [Host Operations & Template Building](docs/operations.md) — Linux host requirements, building/deploying `arenad`, mTLS setup, building Firecracker templates with volume slots, metrics, and GC.
 - [HTTP & Vsock API Reference](docs/api.md) — all `arenad` HTTP endpoints, error codes, streaming NDJSON protocol, and guest vsock messages.
 - [Backlog](BACKLOG.md) — tracked future improvements.
+
+## License
+
+[MIT](LICENSE)

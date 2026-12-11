@@ -17,7 +17,7 @@ use ulid::Ulid;
 
 use crate::VM_GID;
 use crate::VM_UID;
-use crate::config::{Config, Limits};
+use crate::config::{self, Config, Limits};
 use crate::error::ApiError;
 use crate::hostfs;
 use crate::hypervisor;
@@ -205,13 +205,7 @@ pub fn validate_create(
             published.manifest.vcpu, published.manifest.mem_mib
         )));
     }
-    let ttl = body.ttl_s.unwrap_or(limits.default_ttl_s);
-    if ttl == 0 || ttl > limits.max_ttl_s {
-        return Err(ApiError::bad_request(format!(
-            "ttl_s must be 1..={}",
-            limits.max_ttl_s
-        )));
-    }
+    let ttl = limits.validate_ttl(body.ttl_s.unwrap_or(limits.default_ttl_s))?;
     if live_mem.len() >= limits.max_sandboxes {
         return Err(ApiError::sandbox_limit("max_sandboxes reached"));
     }
@@ -408,7 +402,10 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
     }
     let ready_ms = started.elapsed().as_millis() as u64;
     let now = Utc::now();
-    let expires = now + chrono::Duration::seconds(ttl as i64);
+    let expires_at = match config::compute_expires_at(now, ttl) {
+        Ok(expires_at) => expires_at,
+        Err(err) => return fail_create(Some(child), Some(pid), slot, err),
+    };
     let (template_name, template_version, spec_sha256) = match &image {
         Some(image) => (
             image.name.clone(),
@@ -430,7 +427,7 @@ pub fn create(app: &Arc<App>, mut body: CreateBody) -> Result<Created, ApiError>
         mem_mib: mem,
         vcpu,
         created_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
-        expires_at: expires.to_rfc3339_opts(SecondsFormat::Secs, true),
+        expires_at,
         pid,
         forwards: Vec::new(),
         name: name.clone(),
@@ -848,12 +845,7 @@ fn guest_exec(vsock: &Path, id: &str, cmd: Vec<String>, timeout_s: u64) -> Resul
 }
 
 pub fn extend_ttl(app: &App, id: &str, ttl_s: u64) -> Result<String, ApiError> {
-    if ttl_s == 0 || ttl_s > app.config.limits.max_ttl_s {
-        return Err(ApiError::bad_request(format!(
-            "ttl_s must be 1..={}",
-            app.config.limits.max_ttl_s
-        )));
-    }
+    let ttl_s = app.config.limits.validate_ttl(ttl_s)?;
     let meta = {
         let mut map = lock_sandboxes(app);
         match map.get_mut(id) {
@@ -867,8 +859,7 @@ pub fn extend_ttl(app: &App, id: &str, ttl_s: u64) -> Result<String, ApiError> {
                 return Err(ApiError::ttl_expired());
             }
             Some(sandbox) => {
-                let expires = Utc::now() + chrono::Duration::seconds(ttl_s as i64);
-                sandbox.meta.expires_at = expires.to_rfc3339_opts(SecondsFormat::Secs, true);
+                sandbox.meta.expires_at = config::compute_expires_at(Utc::now(), ttl_s)?;
                 sandbox.meta.clone()
             }
         }
@@ -1118,10 +1109,7 @@ pub fn rootfs_quota(app: &App, id: &str) -> QuotaState {
 }
 
 pub fn expired(expires_at: &str) -> bool {
-    let Ok(when) = chrono::DateTime::parse_from_rfc3339(expires_at) else {
-        return false;
-    };
-    Utc::now() > when
+    config::is_expired(expires_at)
 }
 
 pub fn check_caches() -> Result<(), String> {
@@ -1406,5 +1394,48 @@ mod tests {
             "unknown_template"
         );
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn validate_create_respects_allow_no_ttl_and_max_ttl() {
+        let mut catalog = BTreeMap::new();
+        catalog.insert("compose".into(), vec![published("1.0.0", "v1.12.1")]);
+        let no_ttl_body = CreateBody {
+            template: "compose".into(),
+            template_version: None,
+            image: None,
+            mem_mib: None,
+            vcpu: None,
+            ttl_s: Some(0),
+            name: None,
+            persists: Vec::new(),
+        };
+        let mut limits = Limits::default();
+        let err = validate_create(&catalog, &limits, &[], "v1.12.1", &no_ttl_body).unwrap_err();
+        assert_eq!(err.code, "bad_request");
+        assert!(err.message.contains("allow_no_ttl"));
+
+        limits.allow_no_ttl = true;
+        let (_, _, _, ttl) =
+            validate_create(&catalog, &limits, &[], "v1.12.1", &no_ttl_body).unwrap();
+        assert_eq!(ttl, 0);
+
+        limits.default_ttl_s = 0;
+        let default_body = CreateBody {
+            ttl_s: None,
+            ..no_ttl_body.clone()
+        };
+        let (_, _, _, ttl) =
+            validate_create(&catalog, &limits, &[], "v1.12.1", &default_body).unwrap();
+        assert_eq!(ttl, 0);
+
+        limits.max_ttl_s = 0;
+        let week_body = CreateBody {
+            ttl_s: Some(7 * 86_400),
+            ..no_ttl_body
+        };
+        let (_, _, _, ttl) =
+            validate_create(&catalog, &limits, &[], "v1.12.1", &week_body).unwrap();
+        assert_eq!(ttl, 7 * 86_400);
     }
 }

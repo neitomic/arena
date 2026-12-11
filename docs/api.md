@@ -58,6 +58,7 @@ Response (`201 Created`):
 
 Notes:
 - Restored snapshots keep their template's `mem_mib` and `vcpu`; passing different values returns `400 machine_config_mismatch`.
+- `ttl_s` defaults to `limits.default_ttl_s` (1800s) and must be `1..=limits.max_ttl_s` (uncapped when `limits.max_ttl_s = 0`). Passing `ttl_s: 0` disables expiry and returns `"expires_at": "never"`, provided `limits.allow_no_ttl = true` on the host.
 - `name` and each `persists[].name` must match `1..=64` of `[A-Za-z0-9_.-]`, start with an ASCII alphanumeric, and not start with `sb-`.
 - Each persistent volume can be attached to at most one live sandbox at a time.
 
@@ -103,9 +104,9 @@ Response (`200 OK`): `{"repo": "library/postgres", "removed": true, "allowlist":
 
 ### `POST /v1/sandboxes/{id}/extend` — Extend Sandbox TTL
 
-Request JSON: `{"ttl_s": 3600}` (`1..=limits.max_ttl_s`).
+Request JSON: `{"ttl_s": 3600}` (`1..=limits.max_ttl_s`, uncapped when `limits.max_ttl_s = 0`, or `0` to disable expiry when `limits.allow_no_ttl = true`). Also accepts a finite `ttl_s` on a no-TTL sandbox to set a new expiry.
 
-Response (`200 OK`): `{"sandbox_id": "sb-...", "expires_at": "2026-11-25T16:00:00Z"}`.
+Response (`200 OK`): `{"sandbox_id": "sb-...", "expires_at": "2026-11-25T16:00:00Z"}` (or `"expires_at": "never"` when `ttl_s` is `0`).
 
 ---
 

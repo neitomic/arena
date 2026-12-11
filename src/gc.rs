@@ -76,6 +76,7 @@ pub struct GcOptions {
     pub ensure_init: Option<PathBuf>,
     pub devpi_init: Option<PathBuf>,
     pub passwd_file: Option<PathBuf>,
+    pub cgroup_root: PathBuf,
     pub sandbox_max_age: Duration,
     pub now: SystemTime,
 }
@@ -93,6 +94,7 @@ impl Default for GcOptions {
             ensure_init: Some(PathBuf::from("/usr/local/bin/devpi-ensure-init")),
             devpi_init: None,
             passwd_file: Some(PathBuf::from("/var/lib/arena/devpi/root.passwd")),
+            cgroup_root: PathBuf::from("/sys/fs/cgroup/system.slice/arenad.service"),
             sandbox_max_age: Duration::from_secs(24 * 60 * 60),
             now: SystemTime::now(),
         }
@@ -273,8 +275,58 @@ pub fn template_dirs_to_remove(templates: &Path, live: &[String]) -> io::Result<
     Ok(doomed)
 }
 
+pub fn cmdline_matches_sandbox(cmdline: &[u8], sandbox_id: &str) -> bool {
+    let parts: Vec<String> = cmdline
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    let Some(argv0) = parts.first() else {
+        return false;
+    };
+    let bin = Path::new(argv0)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if bin != "firecracker" && bin != "jailer" {
+        return false;
+    }
+    if let Some(pos) = parts.iter().position(|arg| arg == "--id") {
+        return parts.get(pos + 1).map(String::as_str) == Some(sandbox_id);
+    }
+    true
+}
+
+fn cgroup_has_procs(cgroup_root: &Path, sandbox_id: &str) -> bool {
+    let procs = cgroup_root.join(sandbox_id).join("cgroup.procs");
+    fs::read_to_string(procs)
+        .map(|text| text.split_whitespace().next().is_some())
+        .unwrap_or(false)
+}
+
+fn pid_is_live_sandbox(sandbox_dir: &Path, sandbox_id: &str) -> bool {
+    let Ok(text) = fs::read_to_string(sandbox_dir.join("meta.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(pid) = value.get("pid").and_then(|v| v.as_u64()).filter(|p| *p > 0) else {
+        return false;
+    };
+    let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    cmdline_matches_sandbox(&cmdline, sandbox_id)
+}
+
+fn sandbox_is_live(sandbox_dir: &Path, sandbox_id: &str, cgroup_root: &Path) -> bool {
+    cgroup_has_procs(cgroup_root, sandbox_id) || pid_is_live_sandbox(sandbox_dir, sandbox_id)
+}
+
 pub fn stale_sandbox_dirs(
     sandboxes: &Path,
+    cgroup_root: &Path,
     max_age: Duration,
     now: SystemTime,
 ) -> io::Result<Vec<PathBuf>> {
@@ -284,12 +336,18 @@ pub fn stale_sandbox_dirs(
     }
     for ent in fs::read_dir(sandboxes)? {
         let ent = ent?;
-        if !ent.file_name().to_string_lossy().starts_with("sb-") {
+        let name = ent.file_name();
+        let id = name.to_string_lossy();
+        if !id.starts_with("sb-") {
+            continue;
+        }
+        let path = ent.path();
+        if sandbox_is_live(&path, &id, cgroup_root) {
             continue;
         }
         let modified = ent.metadata()?.modified().unwrap_or(now);
         if now.duration_since(modified).unwrap_or_default() > max_age {
-            doomed.push(ent.path());
+            doomed.push(path);
         }
     }
     Ok(doomed)
@@ -446,8 +504,13 @@ pub fn execute(opts: &GcOptions) -> Result<Vec<PathBuf>, String> {
         fs::remove_dir_all(&path).map_err(|err| err.to_string())?;
         removed.push(path);
     }
-    for path in stale_sandbox_dirs(&sandboxes, opts.sandbox_max_age, opts.now)
-        .map_err(|err| err.to_string())?
+    for path in stale_sandbox_dirs(
+        &sandboxes,
+        &opts.cgroup_root,
+        opts.sandbox_max_age,
+        opts.now,
+    )
+    .map_err(|err| err.to_string())?
     {
         fs::remove_dir_all(&path).map_err(|err| err.to_string())?;
         removed.push(path);
@@ -637,6 +700,7 @@ mod tests {
             ensure_init: None,
             devpi_init: None,
             passwd_file: None,
+            cgroup_root: dir.join("cgroup"),
             sandbox_max_age: Duration::from_secs(1),
             now: SystemTime::now() + Duration::from_secs(48 * 3600),
         };
@@ -696,6 +760,7 @@ mod tests {
             ensure_init: None,
             devpi_init: None,
             passwd_file: None,
+            cgroup_root: dir.join("cgroup"),
             sandbox_max_age: Duration::from_secs(3600),
             now: SystemTime::now(),
         };
@@ -704,6 +769,51 @@ mod tests {
         assert!(!dir.join("templates/python/1.1.0").is_dir());
         assert!(dir.join("templates/python/1.2.0").is_dir());
         assert!(dir.join("templates/python/1.4.0").is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_sandbox_dirs_skips_live_sandboxes_and_checks_cmdline() {
+        let dir = std::env::temp_dir().join(format!(
+            "arena-gc-live-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sandboxes = dir.join("sandboxes");
+        let cgroups = dir.join("cgroup");
+        fs::create_dir_all(sandboxes.join("sb-active")).unwrap();
+        fs::create_dir_all(sandboxes.join("sb-dead-cg")).unwrap();
+        fs::create_dir_all(sandboxes.join("sb-orphan")).unwrap();
+        fs::create_dir_all(cgroups.join("sb-active")).unwrap();
+        fs::write(cgroups.join("sb-active/cgroup.procs"), "4242\n").unwrap();
+        fs::create_dir_all(cgroups.join("sb-dead-cg")).unwrap();
+        fs::write(cgroups.join("sb-dead-cg/cgroup.procs"), "\n").unwrap();
+
+        let future = SystemTime::now() + Duration::from_secs(48 * 3600);
+        let doomed =
+            stale_sandbox_dirs(&sandboxes, &cgroups, Duration::from_secs(1), future).unwrap();
+        assert!(!doomed.iter().any(|p| p.ends_with("sb-active")));
+        assert!(doomed.iter().any(|p| p.ends_with("sb-dead-cg")));
+        assert!(doomed.iter().any(|p| p.ends_with("sb-orphan")));
+
+        assert!(cmdline_matches_sandbox(
+            b"./firecracker\0--id\0sb-1\0--api-sock\0/api.sock\0",
+            "sb-1"
+        ));
+        assert!(cmdline_matches_sandbox(
+            b"/usr/local/bin/jailer\0--id\0sb-1\0--exec-file\0/usr/local/bin/firecracker\0",
+            "sb-1"
+        ));
+        assert!(!cmdline_matches_sandbox(
+            b"./firecracker\0--id\0sb-2\0",
+            "sb-1"
+        ));
+        assert!(!cmdline_matches_sandbox(b"/usr/sbin/sshd\0-D\0", "sb-1"));
+        assert!(!cmdline_matches_sandbox(b"", "sb-1"));
         let _ = fs::remove_dir_all(&dir);
     }
 
